@@ -130,6 +130,21 @@ def test_glm4_moe_and_lite_exports() -> None:
     assert one(flash, "kv_a_proj_with_mqa.weight")["placements"] == ["Replicate()", "Replicate()"]
 
 
+def test_glm5_exports_indexers_of_full_layers_only() -> None:
+    names = by_name(export(ir(8, ep=True, layers=78), "glm-5.2", "torch-dtensor"))
+    # Transformers 5 names: the checkpoint's per-expert matrices are stacked into two tensors.
+    attn = ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj",
+            "indexer.wq_b", "indexer.wk", "indexer.weights_proj")  # fmt: skip
+    proj = ("gate_proj", "up_proj", "down_proj")
+    mlp = [*proj, "gate", *(f"shared_experts.{p}" for p in proj)]
+    expected = {f"self_attn.{p}.weight" for p in attn} | {f"mlp.{p}.weight" for p in mlp}
+    expected |= {"mlp.experts.gate_up_proj", "mlp.experts.down_proj"}
+    assert {n.removeprefix("model.layers.{i}.") for n in names if "{i}" in n} == expected
+    indexed = [i for p in names["model.layers.{i}.self_attn.indexer.wk.weight"]
+               for i in range(*p["layers"])]  # fmt: skip
+    assert indexed == [0, 1, 2, *range(6, 78, 4)]
+
+
 def test_granite_tied_uneven_vocabulary() -> None:
     doc = export(ir(8, layers=40), "granite-3.1-8b-instruct", "torch-dtensor")
     assert not any(p["name"] == "lm_head.weight" for p in doc["params"])

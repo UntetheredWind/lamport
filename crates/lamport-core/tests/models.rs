@@ -580,6 +580,74 @@ fn deepseek_v32_matches_checkpoint_elements() {
     assert_eq!(s.total_params - v3.total_params, 61 * per_layer);
 }
 
+/// GLM-5 and GLM-5.2 (`glm_moe_dsa`, DeepSeek-V3.2's layout, BF16). Per dtype, from each
+/// checkpoint's safetensors headers: BF16, plus F32 for the 256-wide router bias of the 75 MoE
+/// layers and of the MTP layer. GLM-5.2 runs the indexer on 21 of its 78 decoder layers; the 57
+/// `shared` layers store none (`wq_b` 4096 x 2048, `wk` 128 x 6144, `weights_proj` 32 x 6144,
+/// `k_norm`) and cache no indexer keys. The MTP layer keeps its own.
+#[test]
+fn glm5_matches_checkpoint_elements() {
+    const INDEXER: u64 = 4096 * 2048 + 128 * 6144 + 32 * 6144 + 2 * 128;
+    for (name, bf16, main, indexed) in [
+        ("glm-5", 753_864_119_552_u64, 743_911_218_432_u64, 78_u64),
+        ("glm-5.2", 753_329_921_024, 743_377_019_904, 21),
+    ] {
+        let s = spec(name).summary();
+        assert_eq!(s.total_params, main, "{name}");
+        assert_eq!(s.mtp_params, 9_952_920_576, "{name}");
+        assert_eq!(
+            s.total_params + s.mtp_params - 76 * 256,
+            bf16,
+            "{name}: BF16"
+        );
+        assert_eq!(s.kv_elements_per_token, 78 * (512 + 64) + indexed * 128);
+        assert_eq!(
+            spec("glm-5").summary().total_params - s.total_params,
+            (78 - indexed) * INDEXER
+        );
+    }
+}
+
+/// GLM-5.2's null `indexer_types` gives the same layers as its explicit list, as Transformers
+/// derives it (`index_topk_freq` 4, `index_skip_topk_offset` 3, or an `index_topk_pattern`).
+#[test]
+fn glm5_indexer_schedule_is_derived_when_null() {
+    let text = std::fs::read_to_string(config("glm-5.2")).unwrap();
+    let explicit = spec("glm-5.2").groups;
+    let base: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let pattern = format!("FF{}", "FSSS".repeat(19));
+    let build = |c: &serde_json::Value| ModelSpec::from_hf_config_str("x", &c.to_string());
+    let mut c = base.clone();
+    c["indexer_types"] = serde_json::Value::Null;
+    assert_eq!(build(&c).unwrap().groups, explicit);
+    c["index_topk_freq"] = 1.into(); // every layer runs its own indexer, as in GLM-5
+    let full = build(&c).unwrap().summary();
+    assert_eq!(full.kv_elements_per_token, 78 * (512 + 64 + 128));
+    c["index_topk_pattern"] = pattern.into(); // the pattern overrides the frequency
+    assert_eq!(build(&c).unwrap().groups, explicit);
+
+    // Refusals, each by name.
+    let types = base["indexer_types"].as_array().unwrap();
+    let with = |i: usize, t: &str| {
+        let mut v = types.clone();
+        v[i] = t.into();
+        serde_json::Value::Array(v)
+    };
+    for (key, value, needle) in [
+        ("indexer_types", types[..77].into(), "77 entries for 78"),
+        ("indexer_types", with(5, "half"), "half"),
+        ("indexer_types", with(0, "shared"), "no top-k to reuse"),
+        ("model_type", "deepseek_v32".into(), "only modelled for glm"),
+        ("model_type", "glm_loop".into(), "GLM-5.4"),
+        ("model_type", "glm5_next".into(), "GLM-5.3-Flash"),
+    ] {
+        let mut c = base.clone();
+        c[key] = value;
+        let err = build(&c).unwrap_err().to_string();
+        assert!(err.contains(needle), "{key}: {err}");
+    }
+}
+
 /// Llama 4 Scout and Maverick (multimodal `llama4`; the language model is `text_config`). The
 /// checkpoints are BF16; `total_size / 2` is the language model plus the vision encoder and
 /// projector, whose 871,932,416 elements (summed from the safetensors headers) Lamport does not

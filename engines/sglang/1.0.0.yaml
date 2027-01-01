@@ -199,6 +199,16 @@ architectures:
         check: "group <= experts"
         source: {file: models/deepseek_v2.py, symbol: DeepseekV2MoE.__init__,
                  cond: "self.tp_size > config.n_routed_experts"}
+  # GlmMoeDsaForCausalLM (models/glm4_moe.py) is DeepseekV2ForCausalLM's layers. Its one shared
+  # expert is fused into the MoE by default, which moves no verdict: its width is the routed one.
+  GlmMoeDsaForCausalLM:
+    extra:
+      - id: glm_moe_dsa_tp_le_experts
+        on: {primitive: fused_moe}
+        group: dense
+        check: "group <= experts"
+        source: {file: models/deepseek_v2.py, symbol: DeepseekV2MoE.__init__,
+                 cond: "self.tp_size > config.n_routed_experts"}
   # Gemma 4 shards attention and its vision tower over the full TP group (get_parallel().tp_size,
   # QKVParallelLinear's default group), not attention TP.
   Gemma4ForConditionalGeneration:

@@ -61,6 +61,8 @@ without network access. Each directory name is the model name used by Lamport.
 | `glm-4.5-air` | `zai-org/GLM-4.5-Air` (`glm4_moe`; 46 layers: 1 dense + 45 MoE with 128 routed + 1 shared expert, QKV bias, no QK norm, 1 MTP layer) | `a24ceef6ce4f3536971efe9b778bdaa1bab18daa` | 110,468,824,832 (elements) |
 | `glm-4.7` | `zai-org/GLM-4.7` (`glm4_moe`; GLM-4.5 architecture at 202,752 context, 1 MTP layer) | `602d01efcdd332c5238ca4bcede555defbe83eb7` | 358,337,791,296 (elements) |
 | `glm-4.7-flash` | `zai-org/GLM-4.7-Flash` (`glm4_moe_lite`; MLA with 20 query heads, 47 layers: 1 dense + 46 MoE with 64 routed + 1 shared expert, 1 MTP layer) | `7dd20894a642a0aa287e9827cb1a1f7f91386b67` | 31,221,488,576 (elements) |
+| `glm-5` | `zai-org/GLM-5` (`glm_moe_dsa`; DeepSeek-V3.2's layout: 78 layers, 3 dense + 75 MoE with 256 routed, top 8, + 1 shared expert, indexer on every layer, 1 MTP layer) | `c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2` | 753,864,139,008 (elements; see GLM-5 and GLM-5.2) |
+| `glm-5.2` | `zai-org/GLM-5.2` (`glm_moe_dsa`; GLM-5 with the indexer on 21 of the 78 layers, the other 57 reusing its top-k) | `cf457fa734ab149ffef225f80893eb38c6ff5cdc` | 753,329,940,480 (elements; see GLM-5 and GLM-5.2) |
 | `deepseek-v4-flash` | `deepseek-ai/DeepSeek-V4-Flash` (`deepseek_v4`; 284B params, 13B active, 43 layers: MLA over 512-wide entries with a 128-token sliding window and per-layer compressed KV cache — CSA (ratio 4, overlapping, lightning indexer top-512) and HCA (ratio 128, read in full), window-only layers 0, 1 and 42 — grouped low-rank output, 256 routed + 1 shared expert per layer, 6 per token, hash routing on the first 3 layers, 1 MTP layer; routed experts FP4, shared/attention/indexer/MTP projections FP8 with 128×128 blocks) | `60d8d70770c6776ff598c94bb586a859a38244f1` | 159,609,485,896 bytes (index `total_size`; FP4 + FP8 mixed, see `crates/lamport-core/tests/models.rs`) |
 | `deepseek-v4-pro` | `deepseek-ai/DeepSeek-V4-Pro` (`deepseek_v4`; 1.6T params, hidden 7168, 61 layers: first two layers HCA, then alternating CSA / HCA, last layer window-only; 128 query heads in 16 output groups, 384 routed + 1 shared expert, 6 per token, 1 MTP layer) | `b5968e9190ef611bbf34a7229255be88a0e937c1` | 864,704,792,696 bytes (index `total_size`; see `tests/models.rs`) |
 | `minimax-m2` | `MiniMaxAI/MiniMax-M2` (`minimax_m2`; 62 MoE layers of 256 routed experts, top 8, no shared expert; 48 query and 8 KV heads of 128 on a 3,072 hidden size) | `2a6104622dd83ee7e424e7d218736021a56745bd` | 228,689,764,864 (elements; see MiniMax-M2) |
@@ -119,7 +121,7 @@ CSA's indexer keys one `index_head_dim`-wide entry per `ratio` tokens on ratio-4
 DeepSeek-V4 also has a published-latency check (`tests/python/test_model.py::test_deepseek_v4_published_latency_trust_check`). It is not an accuracy claim: the test asserts feasibility for every candidate and checks the selected point only, and seven of the 10 published points it lists are outside 20%. The check passes on 1 of 10 (the selected InferenceX SGLang B200 DeepSeek-V4-Pro point at conc 1, public calibration error -19.37%; uncalibrated -80.32%); conc 16 (-16.82%) and conc 32 (-13.83%) stay inside the 20% bound without passing the check. At high concurrency the public calibration is off by -61.21% (Flash, 4 GPUs, conc 1024), -30.90% (Flash, 4 GPUs, conc 4096), +25.54% and +78.63% (Pro, 8 GPUs, conc 1024 and 4096); the uncalibrated datasheet model is 43.60% to 81.68% below the published TPOT except Pro 8 GPUs conc 4096 at +25.04%. Reproduce them by stepping `lamport._core.CostModel` from `DSV4_PUBLISHED_LATENCY` in `tests/python/test_model.py` as that test does (`ctx = 8192 + 1024/2`, `prefill_tokens = 0`, uncalibrated and public calibrations); the per-point errors are listed in the PR body.
 
 The config files are model metadata only (no weights). The models themselves are under their own
-licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, [Qwen-7B-Chat terms](https://huggingface.co/Qwen/Qwen-7B-Chat/blob/93a65d34827a3cc269b727e67004743b723e2f83/LICENSE) for original Qwen, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7, a modified MIT licence for MiniMax-M2 and M2.5, MIT for Phi-3/Phi-4).
+licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, [Qwen-7B-Chat terms](https://huggingface.co/Qwen/Qwen-7B-Chat/blob/93a65d34827a3cc269b727e67004743b723e2f83/LICENSE) for original Qwen, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7/5/5.2, a modified MIT licence for MiniMax-M2 and M2.5, MIT for Phi-3/Phi-4).
 
 ## GPT-J 6B
 
@@ -451,6 +453,49 @@ input / 256 output tokens. Median across 6 baseline reps: TPOT `1.4773 ms`
 (range `1.4759–1.4780 ms`), TTFT `13.7327 ms`, output throughput `653.43 tok/s`.
 
 Reproduce offline with `python -m pytest -q -s tests/python/test_olmo2_latency.py`.
+
+## GLM-5 and GLM-5.2
+
+`model_type: "glm_moe_dsa"` is DeepSeek-V3.2's layout: MLA, a sparse-attention indexer whose
+top 2,048 tokens each query attends to, MoE and one MTP layer (which stores no second embedding
+or head). GLM-5.2 adds `indexer_types`: a `shared` layer reuses the previous `full` layer's
+top-k. It stores no indexer weights, caches no indexer keys and scores nothing. A null
+`indexer_types` is derived as Transformers does. vLLM 0.34.0
+(`vllm/models/deepseek_v32/attention.py`) and SGLang 1.0.0 (`mem_cache/memory_pool.py`,
+`DSATokenToKVPool._should_allocate_index_layer`) allocate no index cache for a shared layer
+either. GLM-5.4 (`glm_loop`) and GLM-5.3-Flash (`glm5_next`) are refused.
+
+**Parameter count.** From the safetensors headers, at the pinned revisions:
+
+| Model | BF16 | FP32 (router biases) | Main model | MTP layer |
+|---|---:|---:|---:|---:|
+| GLM-5 | 753,864,119,552 | 19,456 | 743,911,218,432 | 9,952,920,576 |
+| GLM-5.2 | 753,329,921,024 | 19,456 | 743,377,019,904 | 9,952,920,576 |
+
+The difference is 57 indexers of 9,371,904 elements.
+
+**Latency check.** Every GLM-5.2 FP8 row on 8x MI355X in the SGLang Cookbook
+([benchmarks](https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/docs/src/snippets/configs/zai-org/glm-5.2-benchmarks.jsx)):
+SGLang 0.5.13.post1, TP 8, 8,192 input and 1,024 output tokens, no speculative decoding.
+Lamport steps `mi355x8-xgmi` with FP8 weights and BF16 KV (the launch sets no KV dtype;
+assumed). The source does not say whether TPOT is a mean or a median, so the step is a pure
+decode step (assumed) at context 8,704. Its batch is the concurrency, capped by the launch's
+`--max-running-requests`. That calibration has no GLM measurement in its fit, and nothing was
+tuned to these points.
+
+| Concurrency | Batch | Published (ms) | Datasheet (gap) | MI355X SGLang calibration (gap) |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 13.56 | 2.11 (-84.4%) | 10.05 (-25.9%) |
+| 16 | 16 | 23.60 | 7.17 (-69.6%) | 20.62 (-12.6%) |
+| 64 | 64 | 46.50 | 15.41 (-66.9%) | 36.90 (-20.6%) |
+| 256 | 80 | 56.12 | 16.97 (-69.8%) | 39.72 (-29.2%) |
+| 1024 | 256 | 106.44 | 27.45 (-74.2%) | 57.46 (-46.0%) |
+
+The last three rows are weaker evidence: requests queued (TTFT 19.5, 117.9 and 432 s). At the
+last one, 256 requests of BF16 KV don't fit beside the weights in Lamport's estimate, so the
+engine probably ran fewer. With FP8 KV instead, all five fit and every calibrated gap is wider
+(-26.1%, -14.8%, -25.0%, -33.7%, -53.6%). GLM-5's own Cookbook results aren't used: they were run with
+speculative decoding (accept length 3.48), and the GLM-5.1 page repeats the same output.
 
 ## MiniMax-M2
 

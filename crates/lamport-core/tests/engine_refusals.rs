@@ -151,3 +151,21 @@ fn glm4_engine_refusals_and_search() {
         }
     }
 }
+
+#[test]
+fn glm5_tp_beyond_experts() {
+    // 256 routed experts: SGLang's DeepseekV2MoE refuses TP 512; vLLM 0.34.0 has no such check.
+    let rule = "glm_moe_dsa_tp_le_experts";
+    let (_, sglang) = load("glm-5.2", Engine::Sglang);
+    assert_eq!(sglang.refusals(&split(8, 1, false)), Vec::<String>::new());
+    let r = sglang.refusals(&split(512, 1, false));
+    assert!(
+        r.iter()
+            .any(|m| m.contains(rule) && m.contains("deepseek_v2.py")),
+        "{r:?}"
+    );
+    let (_, vllm) = load("glm-5.2", Engine::Vllm);
+    assert_eq!(vllm.refusals(&split(8, 1, false)), Vec::<String>::new());
+    let r = vllm.refusals(&split(512, 1, false));
+    assert!(r.iter().all(|m| !m.contains("experts")), "{r:?}");
+}

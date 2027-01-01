@@ -225,7 +225,8 @@ impl Compressor {
 /// Attention (which scores compressed entries, `ratio` tokens each).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Indexer {
-    /// Indexer heads (`index_n_heads`).
+    /// Indexer heads (`index_n_heads`). 0, with `head_dim` 0, on a layer that reuses the previous
+    /// layer's top-k (GLM-5.2's `shared`): no indexer weights, keys or scoring.
     pub heads: u32,
     /// Indexer head dimension; one key of this size is cached per token (`index_head_dim`), or per
     /// compressed entry (one per `compressor.ratio` tokens, 4 in CSA).

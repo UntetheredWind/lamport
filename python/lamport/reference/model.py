@@ -32,6 +32,16 @@ TIED_BY_DEFAULT = ("bloom", "qwen2", "qwen3", "smollm3", *GEMMA)
 OUTER_NORM_VECTORS = {"bloom": 4, "gptj": 2}
 """Affine final norm on GPT-J, plus an affine embedding norm on BLOOM."""
 
+DSA = ("deepseek_v32", "glm_moe_dsa")
+"""DeepSeek Sparse Attention: MLA plus an indexer whose top-k tokens each query attends to."""
+
+_UNMODELLED = {
+    "glm_loop": "GLM-5.4",
+    "glm_loop_text": "GLM-5.4",
+    "glm5_next": "GLM-5.3-Flash",
+    "glm5_next_text": "GLM-5.3-Flash",
+}
+
 NEMOTRON_H = "nemotron_h"
 """Mamba-2 / GQA / relu² MLP hybrid: one mixer per layer behind one norm, as
 ``hybrid_override_pattern`` spells it (``M`` Mamba-2, ``*`` attention, ``-`` MLP)."""
@@ -234,8 +244,40 @@ def dense_intermediate(c: dict[str, Any], mt: str) -> int:
     return width // 2 if mt == "qwen" else width
 
 
+def indexer_types(c: dict[str, Any]) -> list[str]:
+    """Each decoder layer's indexer: ``"full"`` runs its own, ``"shared"`` reuses the previous
+    full layer's top-k. A null ``indexer_types`` is derived as Transformers'
+    ``GlmMoeDsaConfig.__post_init__`` does: the ``index_topk_pattern`` string (``F``/``S``), else
+    every ``index_topk_freq``-th layer counted from ``index_skip_topk_offset`` is full."""
+    n = c["num_hidden_layers"]
+    for key in ("index_topk_freq", "index_skip_topk_offset"):
+        if (v := c.get(key)) is not None and (type(v) is not int or v < 0):
+            raise ValueError(f"{key}: expected u32")
+    types = c.get("indexer_types")
+    if types is None and (pattern := c.get("index_topk_pattern")) is not None:
+        if not isinstance(pattern, str):
+            raise ValueError("index_topk_pattern: expected a string of F and S")
+        types = [{"F": "full", "S": "shared"}.get(ch, ch) for ch in pattern]
+    elif types is None:
+        freq = max(c.get("index_topk_freq") or 1, 1)
+        offset = c.get("index_skip_topk_offset")
+        offset = 2 if offset is None else offset
+        types = ["shared" if max(i - offset + 1, 0) % freq else "full" for i in range(n)]
+    if len(types) != n:
+        raise ValueError(f"indexer_types: {len(types)} entries for {n} layers")
+    if bad := [t for t in types if t not in ("full", "shared")]:
+        raise ValueError(f"indexer_types: unsupported indexer type {bad[0]!r}")
+    if types and types[0] == "shared":
+        raise ValueError("indexer_types: layer 0 is shared, there is no top-k to reuse")
+    return list(types)
+
+
 def text_config(c: dict[str, Any]) -> dict[str, Any]:
     """Extract the language config and normalise family-specific dimensions."""
+    if name := _UNMODELLED.get(c.get("model_type", "")):
+        raise ValueError(f"model_type: {name} is not modelled; of GLM-5 only glm_moe_dsa is")
+    if c.get("model_type") == "deepseek_v32" and "shared" in indexer_types(c):
+        raise ValueError("indexer_types: shared indexers are only modelled for glm_moe_dsa")
     if c.get("model_type") in ("bloom", "gptj"):
         return _legacy_mha_config(c)
     if c.get("model_type") == "qwen":
@@ -305,7 +347,11 @@ def layer_config(c: dict[str, Any], mt: str, i: int) -> dict[str, Any]:
     ``global_head_dim`` and, with ``attention_k_eq_v`` (default on), ``num_global_key_value_heads``
     (HF's ``Gemma4TextConfig.per_layer_config``). The checkpoint then has no value projection;
     vLLM loads the key weights into both halves of its fused QKV and caches K and V, so the layer
-    is costed as ordinary GQA. Options no supported checkpoint uses are refused."""
+    is costed as ordinary GQA. Options no supported checkpoint uses are refused.
+
+    A ``glm_moe_dsa`` layer whose indexer type is ``shared`` is marked ``_shared_indexer``."""
+    if mt == "glm_moe_dsa":
+        return dict(c, _shared_indexer=True) if indexer_types(c)[i] == "shared" else c
     if mt != "gemma4_text":
         return c
     for key in _GEMMA4_REFUSED:
@@ -493,7 +539,7 @@ def _attention(  # noqa: PLR0915
         p["norm"] += (2 * kh * kd + vh * vd) * c["linear_conv_kernel_dim"] + 2 * vh + vd
         p["attn_out"] += vh * vd * h
         return p, 0, p["attn_qkv"] + p["attn_out"]
-    if mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
+    if mt.startswith("deepseek") or mt in ("glm4_moe_lite", "glm_moe_dsa", KIMI_LINEAR):
         nh = c["num_attention_heads"]
         nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
         kvl = c["kv_lora_rank"]
@@ -507,7 +553,8 @@ def _attention(  # noqa: PLR0915
         p["norm"] += kvl
         p["attn_out"] += nh * v * h
         kv = kvl + rope
-        if c["model_type"] == "deepseek_v32":  # DSA indexer: wq_b, wk, weights_proj; k_norm
+        # DSA indexer: wq_b, wk, weights_proj; k_norm. A shared layer has none and caches no keys.
+        if c["model_type"] in DSA and not c.get("_shared_indexer"):
             ih, idim = c["index_n_heads"], c["index_head_dim"]
             p["attn_qkv"] += c["q_lora_rank"] * ih * idim + h * idim + h * ih
             p["norm"] += 2 * idim
@@ -551,7 +598,7 @@ def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:  # noqa: PLR0911
     if mt == KIMI_LINEAR:
         first_dense = c.get("first_k_dense_replace") or 0
         return i >= first_dense and i % (c.get("moe_layer_freq") or 1) == 0
-    if mt.startswith("deepseek") or mt in ("glm4_moe", "glm4_moe_lite"):
+    if mt.startswith("deepseek") or mt in ("glm4_moe", "glm4_moe_lite", "glm_moe_dsa"):
         first_dense = c.get("first_k_dense_replace") or 0
         return i >= first_dense and i % (c.get("moe_layer_freq") or 1) == 0
     return False

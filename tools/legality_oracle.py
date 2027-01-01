@@ -445,6 +445,7 @@ _FULL_TP_EXPERT_CAP = (
     "deepseek_v3",
     "deepseek_v32",
     "deepseek_v4",
+    "glm_moe_dsa",
     "kimi_k2",
     "glm4_moe",
     "glm4_moe_lite",

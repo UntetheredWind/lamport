@@ -16,7 +16,7 @@
 //! | GQA + full-width QK norm + MoE without a shared expert | `minimax_m2` |
 //! | Mamba-2 / GQA / relu² MLP or relu² MoE hybrid, one mixer per layer | `nemotron_h` |
 //! | GQA + optional QK norm + dense prefix + MoE + MTP | `glm4_moe` |
-//! | MLA + MoE + MTP | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `kimi_k2` (DeepseekV3ForCausalLM), `glm4_moe_lite` |
+//! | MLA + MoE + MTP | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `kimi_k2` (DeepseekV3ForCausalLM), `glm4_moe_lite`, `glm_moe_dsa` (GLM-5, GLM-5.2) |
 //! | KDA linear attention (3:1) + NoPE MLA + MoE + shared expert | `kimi_linear` |
 //! | MLA + sliding window + compressed KV cache (CSA / HCA) + MoE + MTP | `deepseek_v4` |
 
@@ -60,7 +60,7 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
+const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, glm_moe_dsa, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
@@ -106,6 +106,11 @@ pub(crate) struct HfConfig {
     pub(crate) index_n_heads: Option<u32>,
     pub(crate) index_head_dim: Option<u32>,
     pub(crate) index_topk: Option<u32>,
+    // Which layers run the indexer (`glm_moe_dsa`; see `shared_indexers`)
+    pub(crate) indexer_types: Option<Vec<String>>,
+    pub(crate) index_topk_pattern: Option<String>,
+    pub(crate) index_topk_freq: Option<u32>,
+    pub(crate) index_skip_topk_offset: Option<u32>,
     // DeepSeek-V4: compressed attention (CSA / HCA), grouped low-rank output, hash-routed layers
     pub(crate) o_groups: Option<u32>,
     pub(crate) o_lora_rank: Option<u32>,
@@ -1568,8 +1573,57 @@ fn glm4_moe(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, boo
     Ok((groups, false))
 }
 
-/// DeepSeek-V2/V3 and GLM-4 MoE Lite (`glm4_moe_lite`, GLM-4.7-Flash): MLA attention, dense first
-/// layers, MoE with shared experts, MTP layers.
+/// Which decoder layers of a sparse-attention model are `shared`: they reuse the previous layer's
+/// top-k instead of running an indexer. `indexer_types` decides; when it is null it is derived as
+/// Transformers' `GlmMoeDsaConfig.__post_init__` does, from `index_topk_pattern` (`F`/`S`), else
+/// from `index_topk_freq` and `index_skip_topk_offset` (a frequency of 1: every layer is full).
+fn shared_indexers(c: &HfConfig, n: u32) -> Result<Vec<bool>, SpecError> {
+    let types = c.indexer_types.clone().or_else(|| {
+        let name = |ch| match ch {
+            'F' => "full".to_owned(),
+            'S' => "shared".to_owned(),
+            other => String::from(other),
+        };
+        Some(c.index_topk_pattern.as_ref()?.chars().map(name).collect())
+    });
+    let field = if c.indexer_types.is_some() {
+        "indexer_types"
+    } else if c.index_topk_pattern.is_some() {
+        "index_topk_pattern"
+    } else {
+        "index_topk_freq"
+    };
+    let invalid = |message: String| SpecError::Field { field, message };
+    let shared = if let Some(types) = types {
+        if types.len() != n as usize {
+            return Err(invalid(format!("{} entries for {n} layers", types.len())));
+        }
+        types
+            .iter()
+            .map(|t| match t.as_str() {
+                "full" => Ok(false),
+                "shared" => Ok(true),
+                other => Err(invalid(format!("unsupported indexer type {other:?}"))),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        let freq = c.index_topk_freq.unwrap_or(1).max(1);
+        let offset = c.index_skip_topk_offset.unwrap_or(2);
+        (0..n)
+            .map(|i| !(i + 1).saturating_sub(offset).is_multiple_of(freq))
+            .collect()
+    };
+    if shared.first() == Some(&true) {
+        return Err(invalid(
+            "layer 0 is shared: there is no top-k to reuse".into(),
+        ));
+    }
+    Ok(shared)
+}
+
+/// DeepSeek-V2/V3, GLM-4 MoE Lite (`glm4_moe_lite`, GLM-4.7-Flash) and GLM-5 / GLM-5.2
+/// (`glm_moe_dsa`, DeepSeek-V3.2's layout): MLA attention, dense first layers, MoE with shared
+/// experts, MTP layers.
 fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
     if c.attention_bias == Some(true) {
         return Err(SpecError::Field {
@@ -1586,7 +1640,7 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         v_head_dim: req(c.v_head_dim, "v_head_dim")?,
         out_lora: None,
         compressor: None,
-        indexer: if mt == "deepseek_v32" {
+        indexer: if matches!(mt, "deepseek_v32" | "glm_moe_dsa") {
             req(c.q_lora_rank, "q_lora_rank")?; // the indexer's queries come from it
             Some(Indexer {
                 heads: req(c.index_n_heads, "index_n_heads")?,
@@ -1598,6 +1652,23 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
             None
         },
     };
+    // A shared layer is an indexer with no heads: it attends to the same top-k, but it has no
+    // indexer weights, caches no keys and scores nothing. The MTP layer keeps its own indexer.
+    let (mut reuse, mut shared) = (attention, Vec::new());
+    if let Attention::Mla {
+        indexer: Some(ix), ..
+    } = &mut reuse
+    {
+        (ix.heads, ix.head_dim) = (0, 0);
+        shared = shared_indexers(c, k.n_layers)?;
+        // The engines share top-k in DeepSeek-V3.2 configs too; no published one asks for it.
+        if mt == "deepseek_v32" && shared.contains(&true) {
+            return Err(SpecError::Field {
+                field: "indexer_types",
+                message: "shared indexers are only modelled for glm_moe_dsa".into(),
+            });
+        }
+    }
     let experts = req(c.n_routed_experts, "n_routed_experts")?;
     let top_k = req(c.num_experts_per_tok, "num_experts_per_tok")?;
     if top_k > experts {
@@ -1624,6 +1695,8 @@ fn mla_moe(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
     let mut layers = Vec::with_capacity(k.n_layers as usize);
     for i in 0..k.n_layers {
         let is_moe = i >= first_dense && i % freq == 0;
+        let reused = shared.get(i as usize) == Some(&true);
+        let attention = if reused { reuse } else { attention };
         layers.push((attention, if is_moe { moe } else { dense_ffn(c, false)? }));
     }
     let mut groups = group_layers(layers, LayerRole::Decoder, 0);
@@ -1869,6 +1942,14 @@ fn with_v4_caches(
     Ok(out)
 }
 
+/// A newer GLM whose layers differ from `glm_moe_dsa`: refused by name.
+fn unmodelled(model: &str) -> SpecError {
+    SpecError::Field {
+        field: "model_type",
+        message: format!("{model} is not modelled; of GLM-5 only glm_moe_dsa is"),
+    }
+}
+
 /// Read the bounded input before adapting any family-specific dimensions.
 fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
     if text.len() as u64 > MAX_CONFIG_BYTES {
@@ -1882,6 +1963,12 @@ fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
         Some("qwen") => original_qwen(&mut c, text)?,
         Some("bloom" | "gptj") => legacy_mha_config(&mut c, text)?,
         Some("phi3") => phi3_config(text)?,
+        Some("glm_loop" | "glm_loop_text") => return Err(unmodelled("GLM-5.4 (glm_loop)")),
+        Some("glm5_next" | "glm5_next_text") => {
+            return Err(unmodelled(
+                "GLM-5.3-Flash (Glm5NextForConditionalGeneration)",
+            ));
+        }
         _ => {}
     }
     Ok(c)
@@ -1895,8 +1982,7 @@ impl ModelSpec {
     /// is missing or zero.
     pub fn from_hf_config_str(name: &str, text: &str) -> Result<Self, SpecError> {
         let mut c = parse_config(text)?;
-        let model_type = c.model_type.clone().unwrap_or_default();
-        let mut vision = None;
+        let (model_type, mut vision) = (c.model_type.clone().unwrap_or_default(), None);
         // Llama 4 checkpoints are multimodal: the language model is `text_config`. Only it is
         // modelled; the vision encoder's weights are not counted (see `models/README.md`).
         let mt = match model_type.as_str() {
@@ -1972,7 +2058,8 @@ impl ModelSpec {
             "minimax_m2" => minimax_m2,
             "kimi_linear" => kimi_linear,
             "glm4_moe" => glm4_moe,
-            "deepseek_v2" | "deepseek_v3" | "deepseek_v32" | "kimi_k2" | "glm4_moe_lite" => mla_moe,
+            "deepseek_v2" | "deepseek_v3" | "deepseek_v32" | "kimi_k2" | "glm4_moe_lite"
+            | "glm_moe_dsa" => mla_moe,
             "deepseek_v4" => deepseek_v4,
             "nemotron_h" => nemotron_h,
             _ => return Err(SpecError::Unsupported(model_type)),

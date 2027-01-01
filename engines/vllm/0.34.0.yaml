@@ -131,6 +131,9 @@ architectures:
   # Gemma 4's vision tower is HF AutoModel, replicated on every rank (gemma4_mm.py).
   Gemma4ForConditionalGeneration: {skip: [vision_heads, vision_mlp]}
   Gemma4UnifiedForConditionalGeneration: {skip: [vision_heads, vision_mlp]}
+  # GlmMoeDsaForCausalLM needs no entry: on CUDA and ROCm it is DeepseekV32ForCausalLM
+  # (vllm/models/deepseek_v32/__init__.py), whose heads and MoE widths follow the common rules
+  # and which checks no TP size against n_routed_experts.
   GptOssForCausalLM:
     extra:
       - id: gpt_oss_world

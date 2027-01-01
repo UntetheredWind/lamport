@@ -19,7 +19,7 @@ MODELS = [
     "llama-3.1-8b", "llama-3.1-70b", "qwen3-30b-a3b", "deepseek-v3", "mistral-7b-v0.1",
     "gpt-oss-20b", "deepseek-v3.2", "llama-4-scout", "qwen3-next-80b-a3b", "qwen3.5-27b",
     "qwen3.5-35b-a3b", "gemma-2-9b", "gemma-3-4b", "gemma-4-31b", "gemma-4-26b-a4b",
-    "nemotron-nano-9b-v2", "glm-4.5", "glm-4.5-air", "glm-4.7-flash",
+    "nemotron-nano-9b-v2", "glm-4.5", "glm-4.5-air", "glm-4.7-flash", "glm-5", "glm-5.2",
     "nemotron-3-nano-30b-a3b", "kimi-linear-48b-a3b-instruct",
     "nemotron-3-nano-30b-a3b", "deepseek-v4-flash", "deepseek-v4-pro",
     "olmo-2-0425-1b-instruct", "olmo-2-0325-32b-instruct", "minimax-m2", "minimax-m2.5",
@@ -39,6 +39,8 @@ EK = {
     "glm-4.5": (160, 8),
     "glm-4.5-air": (128, 8),
     "glm-4.7-flash": (64, 4),
+    "glm-5": (256, 8),
+    "glm-5.2": (256, 8),
     "kimi-linear-48b-a3b-instruct": (256, 8),
     "deepseek-v4-flash": (256, 6),
     "deepseek-v4-pro": (384, 6),
@@ -102,7 +104,7 @@ def _case(rng: np.random.Generator) -> dict[str, Any]:
         state["prefill_context"] = int(rng.integers(0, 32768))
     if "vision_config" in cfg and rng.random() < 0.6:
         state["prefill_images"] = float(rng.integers(1, 5))
-    if model in ("deepseek-v3", "glm-4.5", "glm-4.5-air", "glm-4.7-flash",
+    if model in ("deepseek-v3", "glm-4.5", "glm-4.5-air", "glm-4.7-flash", "glm-5", "glm-5.2",
                  "deepseek-v4-flash", "deepseek-v4-pro") and rng.random() < 0.5:  # fmt: skip
         state["spec_k"] = 1
         state["acceptance"] = [float(rng.uniform(0.5, 0.95))]
@@ -281,15 +283,17 @@ def test_windowed_parity(tmp_path: Path, model: str, prefill_context: int) -> No
 
 
 @pytest.mark.parametrize("prefill_context", [0, 1500, 3000])
-def test_sparse_attention_parity(prefill_context: int) -> None:
+@pytest.mark.parametrize("model", ["deepseek-v3.2", "glm-5", "glm-5.2"])
+def test_sparse_attention_parity(model: str, prefill_context: int) -> None:
     """DeepSeek Sparse Attention: contexts below and above the 2,048-token top-k, prefill
-    chunks inside, across and beyond it, MTP speculative decode, on a machine that fits."""
-    path = ROOT / "models" / "deepseek-v3.2" / "config.json"
+    chunks inside, across and beyond it, MTP speculative decode, on a machine that fits; GLM-5.2
+    mixes layers that run the indexer with layers that reuse its top-k."""
+    path = ROOT / "models" / model / "config.json"
     cfg = json.loads(path.read_text(encoding="utf-8"))
     for plan in ({"tp": 16, "weight_format": "bf16"},
                  {"tp": 8, "pp": 2, "groups_in_flight": 2, "weight_format": "bf16"}):  # fmt: skip
         c = {
-            "model": "deepseek-v3.2", "machine": "sn40l-16", "cfg": cfg, "plan": plan,
+            "model": model, "machine": "sn40l-16", "cfg": cfg, "plan": plan,
             "hal": False,
             "state": {"contexts": [100.0, 1900.0, 2500.0, 40000.0], "prefill_tokens": 1000,
                       "prefill_context": prefill_context, "spec_k": 1, "acceptance": [0.8]},

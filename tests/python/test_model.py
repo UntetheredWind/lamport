@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from lamport import model
+from lamport.reference import layers as ref_layers
 from lamport.reference import model as ref_model
 from lamport.reference.layers import spans
 
@@ -604,6 +605,109 @@ def test_glm4_published_latency_trust_check() -> None:
     abs_errors.sort()
     median_err = abs_errors[len(abs_errors) // 2]
     assert median_err < 0.35, f"median |error| {median_err:.1%} over {len(abs_errors)} points"
+
+
+GLM52 = ROOT / "models/glm-5.2/config.json"
+# wq_b, wk, weights_proj and k_norm (weight and bias) of one layer's indexer.
+GLM5_INDEXER = 4096 * 2048 + 128 * 6144 + 32 * 6144 + 2 * 128
+
+
+@pytest.mark.parametrize(
+    ("name", "bf16", "main", "indexed"),
+    [
+        ("glm-5", 753_864_119_552, 743_911_218_432, 78),
+        ("glm-5.2", 753_329_921_024, 743_377_019_904, 21),
+    ],
+)
+def test_glm5_checkpoint_elements(name: str, bf16: int, main: int, indexed: int) -> None:
+    """Per dtype from the safetensors headers: BF16, and F32 for the 256-wide router bias of the
+    75 MoE layers and of the MTP layer."""
+    config = json.loads((ROOT / "models" / name / "config.json").read_text(encoding="utf-8"))
+    s = ref_model.summary(config)
+    assert (s["total_params"], s["mtp_params"]) == (main, 9_952_920_576)
+    assert s["total_params"] + s["mtp_params"] == bf16 + 76 * 256
+    assert s["kv_elements_per_token"] == 78 * (512 + 64) + indexed * 128
+    assert s["total_params"] == 743_911_218_432 - (78 - indexed) * GLM5_INDEXER
+
+
+def test_glm5_shared_layer_stores_no_indexer() -> None:
+    """GLM-5.2 layer 6 runs the indexer and layer 7 reuses its top-k: 7 has no indexer weights or
+    keys, and past the 2,048-token top-k its decode reads stop growing; 6 still reads every
+    token's 128-element key."""
+    config = json.loads(GLM52.read_text(encoding="utf-8"))
+    built = ref_layers.from_config("glm-5.2", config)
+    full, shared = built.layers[6], built.layers[7]
+    assert (full.topk, full.index_kv, shared.topk, shared.index_kv) == (2048, 128, 2048, 0)
+    assert shared.index_flops == 0 < full.index_flops
+    weights = [sum(t.params * t.count for t in x.tensors) for x in (full, shared)]
+    assert weights[0] - weights[1] == GLM5_INDEXER
+
+    def read(layer: ref_layers.Layer, context: int) -> float:
+        return ref_layers.kv_read_elements(layer, [context])
+
+    assert read(shared, 4096) == read(shared, 65536) == 2048 * (512 + 64)
+    assert read(full, 65536) - read(full, 4096) == (65536 - 4096) * 128
+    assert built.mtp_layers[0].index_kv == 128  # the MTP layer keeps its own
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("indexer_types", ["full"] * 77, "77 entries for 78"),
+        ("indexer_types", ["full"] * 77 + ["half"], "half"),
+        ("indexer_types", ["shared"] * 78, "no top-k to reuse"),
+        ("model_type", "deepseek_v32", "only modelled for glm"),
+        ("model_type", "glm_loop", "GLM-5.4"),
+        ("model_type", "glm5_next", "GLM-5.3-Flash"),
+        ("index_topk_freq", 4.0, "expected u32"),
+        ("index_skip_topk_offset", -3, "expected u32"),
+    ],
+)
+def test_glm5_refusals(tmp_path: Path, field: str, value: object, match: str) -> None:
+    config = json.loads(GLM52.read_text(encoding="utf-8")) | {field: value}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=match):
+        model.from_hf_config(path)
+    with pytest.raises(ValueError, match=match):
+        ref_model.summary(config)
+
+
+# Every GLM-5.2 FP8 row on 8x MI355X in the SGLang Cookbook (Apache-2.0), SGLang 0.5.13.post1,
+# 8,192 input / 1,024 output tokens, random-range-ratio 1.0, no speculative decoding:
+# https://github.com/sgl-project/sglang/blob/168f85b3a1d85935da845cef2dd7fdd777329db1/docs/src/snippets/configs/zai-org/glm-5.2-benchmarks.jsx
+# (client concurrency, the launch recipe's --max-running-requests in glm-5.2.jsx, TPOT ms,
+# TTFT ms). The last three queued for a long time, so they are weaker evidence.
+GLM52_PUBLISHED_TPOT = [
+    (1, None, 13.56, 634),
+    (16, None, 23.60, 5_411),
+    (64, 80, 46.50, 19_526),
+    (256, 80, 56.12, 117_866),
+    (1024, 256, 106.44, 432_058),
+]
+
+
+def test_glm5_published_latency_trust_check() -> None:
+    """All five points, none chosen by its error, and no bound on the errors. GLM isn't in the
+    MI355X fit. Assumes FP8 weights, BF16 KV (the launch sets no KV dtype) and, the source not
+    saying whether TPOT is a mean or a median, a pure decode step of min(concurrency, cap) requests.
+    GLM-5's own Cookbook results aren't used: they ran with speculative decoding (accept length
+    3.48), and the GLM-5.1 page repeats the same output. See models/README.md for the errors."""
+    from lamport import _core  # noqa: PLC0415
+
+    plan = json.dumps({"tp": 8, "weight_format": "fp8", "kv_format": "bf16"})
+    machine = str(ROOT / "machines/mi355x8-xgmi.yaml")
+    calib = str(ROOT / "calibrations/public/mi355x8-xgmi.sglang.calib.yaml")
+    for conc, cap, published, ttft in GLM52_PUBLISHED_TPOT:
+        batch = min(conc, cap or conc)
+        state = json.dumps({"contexts": [8192 + 1024 / 2] * batch})
+        got = []
+        for c in (None, calib):
+            step = json.loads(_core.CostModel(str(GLM52), machine, "{}", c).step(plan, state))
+            got.append(f"{1000 * step['tpot']:.2f} ms {1000 * step['tpot'] / published - 1:+.1%}")
+            assert step["tpot"] > 0
+            got.append("fits" if step["feasible"] else "does not fit")
+        print(f"conc {conc} batch {batch} TTFT {ttft} published {published}:", *got, sep="  ")
 
 
 # Published SGLang Cookbook primary serving benchmark of Kimi-Linear-48B-A3B-Instruct on one AMD

@@ -51,6 +51,7 @@ _EXPERT_LAYOUT = {
     "deepseek_v2": ("out_in", False), "deepseek_v3": ("out_in", False),
     "deepseek_v32": ("out_in", False), "kimi_k2": ("out_in", False),
     "glm4_moe": ("out_in", False), "glm4_moe_lite": ("out_in", False),
+    "glm_moe_dsa": ("out_in", False),
     "gpt_oss": ("in_out", True), "llama4": ("in_out", False),
 }  # fmt: skip
 _SUPPORTED = (
@@ -119,7 +120,7 @@ def _attention(att: Mapping[str, Any], c: _Ctx, layers: tuple[int, int]) -> list
         )
         out = q + _linear(f"{a}.kv_a_proj_with_mqa", _ATTN, "replicate", layers=layers)
         out += _linear(f"{a}.kv_b_proj", _ATTN, "colwise", layers=layers)
-        if att.get("indexer"):
+        if att.get("indexer") and att["indexer"]["heads"]:  # a shared layer stores none
             for t in ("wq_b", "wk", "weights_proj"):
                 out += _linear(f"{a}.indexer.{t}", _ATTN, "replicate", layers=layers)
         _check_div(att["heads"], c.tp, "attention heads", c)

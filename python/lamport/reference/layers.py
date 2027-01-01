@@ -23,6 +23,7 @@ from typing import Any, Literal
 import numpy as np
 
 from lamport.reference.model import (
+    DSA,
     GEMMA,
     KIMI_LINEAR,
     MODEL_TYPE_ALIASES,
@@ -343,7 +344,7 @@ def tp_units(  # noqa: PLR0912
         # SGLang view wo_a by n_groups // tp). The compressors are replicated.
         out.append(("query heads", a["num_attention_heads"], False, False))
         out.append(("output groups", a["o_groups"], False, False))
-    elif mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
+    elif mt.startswith("deepseek") or mt in ("glm4_moe_lite", "glm_moe_dsa", KIMI_LINEAR):
         out.append(("query heads", a["num_attention_heads"], False, False))
     else:
         nh = a["num_attention_heads"]
@@ -426,7 +427,7 @@ def _attention(
         return gdn, 0, vh, 0, 0
     if mt == V4:
         return _v4_attention(c, linear)
-    if mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
+    if mt.startswith("deepseek") or mt in ("glm4_moe_lite", "glm_moe_dsa", KIMI_LINEAR):
         nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
         kvl = c["kv_lora_rank"]
         t: list[Tensor] = []
@@ -445,7 +446,7 @@ def _attention(
         dec = 2 * nh * (2 * kvl + rope)
         pre = 2 * nh * (nope + rope + v)
         ix = _indexer(c)
-        if ix is not None:
+        if ix is not None and not c.get("_shared_indexer"):
             ih, idim, _ = ix
             mm = c["q_lora_rank"] * ih * idim + h * idim + h * ih  # wq_b, wk, weights_proj
             t = [Tensor("attn_qkv", mm, "replicate"), Tensor("norm", 2 * idim, "replicate"), *t]
@@ -669,7 +670,7 @@ def spans(c: dict[str, Any], mt: str) -> list[tuple[int | None, int | None]]:
 
 def _indexer(c: dict[str, Any]) -> tuple[int, int, int] | None:
     """DeepSeek Sparse Attention's indexer: (heads, head dim, top-k), if the model has one."""
-    if c["model_type"] != "deepseek_v32":
+    if c["model_type"] not in DSA:
         return None
     return c["index_n_heads"], c["index_head_dim"], c["index_topk"]
 
@@ -705,7 +706,8 @@ def _layer(
     h = c["hidden_size"]
     if mt == V4:
         return _v4_layer(c, i, mtp, window=window)
-    at, kv, kvh, dec, pre = _attention(layer_config(c, mt, i) if not mtp else c, mt, linear)
+    lc = layer_config(c, mt, i) if not mtp else c  # the MTP layer keeps its own indexer
+    at, kv, kvh, dec, pre = _attention(lc, mt, linear)
     ft, m = _ffn(c, mt, moe, i)
     extra = [Tensor("norm", (4 if mt in (*GEMMA, "bloom") else 2) * h, "replicate")]
     if mtp:
@@ -730,6 +732,8 @@ def _layer(
         return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window, chunk=chunk,
                      ssm_state=ssm, conv_state=conv, state_flops=flops)  # fmt: skip
     ih, idim, topk = ix
+    if lc.get("_shared_indexer"):  # reads the same top-k; no keys cached, nothing scored
+        ih = idim = 0
     return Layer(i, tuple(at + ft + extra), kv, kvh, dec, pre, m, mtp, window,
                  topk=topk, index_kv=idim, index_flops=2 * ih * (idim + 1))  # fmt: skip
 
@@ -784,7 +788,7 @@ def lora_targets(
         out += [(h, ql, "rep"), (ql, nh * hd, "col"), (h, hd, "rep")]
         out += [(nh * hd // c["o_groups"], c["o_groups"] * c["o_lora_rank"], "col"),
                 (c["o_groups"] * c["o_lora_rank"], h, "row")]  # fmt: skip
-    elif mt.startswith("deepseek") or mt in ("glm4_moe_lite", KIMI_LINEAR):
+    elif mt.startswith("deepseek") or mt in ("glm4_moe_lite", "glm_moe_dsa", KIMI_LINEAR):
         nope, rope, v = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
         kvl = c["kv_lora_rank"]
         if c.get("q_lora_rank"):
