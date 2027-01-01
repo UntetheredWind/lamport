@@ -131,6 +131,17 @@ architectures:
   # Gemma 4's vision tower is HF AutoModel, replicated on every rank (gemma4_mm.py).
   Gemma4ForConditionalGeneration: {skip: [vision_heads, vision_mlp]}
   Gemma4UnifiedForConditionalGeneration: {skip: [vision_heads, vision_mlp]}
+  # Also read at this commit (vllm/model_executor/models/ernie45_moe.py): query and KV heads,
+  # both MLP sizes and the expert intermediate follow the common rules, and the MTP weights are
+  # skipped (weight mapper "mtp": None; ernie_mtp.py loads them for speculative decoding only).
+  Ernie4_5_MoeForCausalLM:
+    extra:
+      - id: ernie4_5_moe_tp_le_experts
+        on: {primitive: fused_moe}
+        group: attn
+        check: "group <= experts"
+        source: {file: vllm/model_executor/models/ernie45_moe.py, symbol: Ernie4_5_MoeMoE.__init__,
+                 cond: "self.tp_size > config.moe_num_experts"}
   GptOssForCausalLM:
     extra:
       - id: gpt_oss_world

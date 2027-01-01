@@ -1043,7 +1043,7 @@ impl Inventory {
                 };
                 tensors.push(norm(g.norms() * h));
                 if g.role == LayerRole::Mtp {
-                    tensors.push(norm(3 * h));
+                    tensors.push(norm(g.mtp_norms() * h));
                     tensors.push(Tensor {
                         class: TensorClass::MtpProj,
                         params: 2 * h * h,

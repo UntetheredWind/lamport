@@ -65,6 +65,7 @@ without network access. Each directory name is the model name used by Lamport.
 | `deepseek-v4-pro` | `deepseek-ai/DeepSeek-V4-Pro` (`deepseek_v4`; 1.6T params, hidden 7168, 61 layers: first two layers HCA, then alternating CSA / HCA, last layer window-only; 128 query heads in 16 output groups, 384 routed + 1 shared expert, 6 per token, 1 MTP layer) | `b5968e9190ef611bbf34a7229255be88a0e937c1` | 864,704,792,696 bytes (index `total_size`; see `tests/models.rs`) |
 | `minimax-m2` | `MiniMaxAI/MiniMax-M2` (`minimax_m2`; 62 MoE layers of 256 routed experts, top 8, no shared expert; 48 query and 8 KV heads of 128 on a 3,072 hidden size) | `2a6104622dd83ee7e424e7d218736021a56745bd` | 228,689,764,864 (elements; see MiniMax-M2) |
 | `minimax-m2.5` | `MiniMaxAI/MiniMax-M2.5` (`minimax_m2`; MiniMax-M2's shapes with new weights) | `36f171c15db66576b4b40a4011eb77fe9ac770c2` | 228,689,764,864 (elements; see MiniMax-M2) |
+| `ernie-4.5-21b-a3b` | `baidu/ERNIE-4.5-21B-A3B-PT` (`ernie4_5_moe`; 28 layers: 1 dense + 27 MoE with 64 routed experts top-6 and a shared expert two wide, tied embeddings, 1 dense MTP layer) | `87db95487941cb39592ee0abca3b9155a6d19c5c` | 43,906,162,432 |
 
 For Qwen3-0.6B-Base the [single file](https://huggingface.co/Qwen/Qwen3-0.6B-Base/blob/da87bfb608c14b7cf20ba1ce41287e8de496c0cd/model.safetensors)
 holds 310 BF16 tensors. Their byte ranges sum to 1,192,135,096 file bytes less the 8-byte
@@ -97,6 +98,8 @@ Gemma 4's full-attention layers (`attention_k_eq_v`) ship no value projection: t
 
 The GLM-4 MoE checkpoints (`glm4_moe` and `glm4_moe_lite`) report element counts in `model.safetensors.index.json` `total_size` (matching the Hugging Face safetensors totals: all tensors BF16 except each MoE and MTP layer's router `e_score_correction_bias` in FP32). As in DeepSeek-V3, the MTP layer stores its own copies of `embed_tokens` and `shared_head.head` (`2 × vocab × hidden`) that serving engines share with the main model; adding those to `total_params + mtp_params` matches every checkpoint to 0 elements.
 
+ERNIE 4.5's index `total_size` counts real bytes: 21,948,655,808 elements, all BF16 except each MoE layer's router (`gate.weight` and `moe_statics.e_score_correction_bias`, 4,425,408 elements) in FP32. The head is tied, so no `lm_head` is stored. `total_params` (21,825,437,888) plus `mtp_params` (123,217,920) is the element count. The MTP module has a dense MLP and two norms of its own (`mtp_emb_norm`, `mtp_hidden_norm`) and, unlike DeepSeek's and GLM's, no shared-head norm.
+
 Kimi Linear's index `total_size` counts real bytes: every tensor is BF16 except each KDA layer's `A_log` (32 values) and `dt_bias` (4,096 values), stored in FP32 (82,560 elements over 20 layers, 165,120 extra bytes). Its `total_parameters` (49,122,681,728) counts stored elements; 2 × that plus the FP32 extra bytes equals `total_size` to the byte. The 7 MLA full-attention layers cache the latent and rope key (512 + 64 elements per token), so the hybrid stores 7/27 of an all-MLA model's KV.
 
 DeepSeek-V4 (`deepseek_v4`) is a mixed FP4 + FP8 checkpoint: routed expert matrices (main and
@@ -119,7 +122,7 @@ CSA's indexer keys one `index_head_dim`-wide entry per `ratio` tokens on ratio-4
 DeepSeek-V4 also has a published-latency check (`tests/python/test_model.py::test_deepseek_v4_published_latency_trust_check`). It is not an accuracy claim: the test asserts feasibility for every candidate and checks the selected point only, and seven of the 10 published points it lists are outside 20%. The check passes on 1 of 10 (the selected InferenceX SGLang B200 DeepSeek-V4-Pro point at conc 1, public calibration error -19.37%; uncalibrated -80.32%); conc 16 (-16.82%) and conc 32 (-13.83%) stay inside the 20% bound without passing the check. At high concurrency the public calibration is off by -61.21% (Flash, 4 GPUs, conc 1024), -30.90% (Flash, 4 GPUs, conc 4096), +25.54% and +78.63% (Pro, 8 GPUs, conc 1024 and 4096); the uncalibrated datasheet model is 43.60% to 81.68% below the published TPOT except Pro 8 GPUs conc 4096 at +25.04%. Reproduce them by stepping `lamport._core.CostModel` from `DSV4_PUBLISHED_LATENCY` in `tests/python/test_model.py` as that test does (`ctx = 8192 + 1024/2`, `prefill_tokens = 0`, uncalibrated and public calibrations); the per-point errors are listed in the PR body.
 
 The config files are model metadata only (no weights). The models themselves are under their own
-licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, [Qwen-7B-Chat terms](https://huggingface.co/Qwen/Qwen-7B-Chat/blob/93a65d34827a3cc269b727e67004743b723e2f83/LICENSE) for original Qwen, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7, a modified MIT licence for MiniMax-M2 and M2.5, MIT for Phi-3/Phi-4).
+licences (Llama 3.1 and Llama 4 Community Licenses, the Gemma Terms of Use, [Qwen-7B-Chat terms](https://huggingface.co/Qwen/Qwen-7B-Chat/blob/93a65d34827a3cc269b727e67004743b723e2f83/LICENSE) for original Qwen, Apache-2.0 for Granite, Qwen2, Qwen3, Mistral and gpt-oss, the DeepSeek model licence, a modified MIT licence for Kimi-K2, the NVIDIA Open Model License for Nemotron Nano v2, MIT for GLM-4.5/4.7, a modified MIT licence for MiniMax-M2 and M2.5, MIT for Phi-3/Phi-4, Apache-2.0 for ERNIE 4.5).
 
 ## GPT-J 6B
 
@@ -506,3 +509,43 @@ The step leaves out prefill work that shares the engine at high concurrency; we 
 separated how much of the gap that is.
 
 Reproduce offline with `python -m pytest -q -s tests/python/test_model.py -k minimax_m2_published`.
+
+## ERNIE 4.5
+
+[Baidu's configuration](https://huggingface.co/baidu/ERNIE-4.5-21B-A3B-PT/blob/87db95487941cb39592ee0abca3b9155a6d19c5c/config.json)
+is unchanged (Apache-2.0). The layer rule and shapes follow Transformers 5.0.0
+([`modeling_ernie4_5_moe.py`](https://github.com/huggingface/transformers/blob/v5.0.0/src/transformers/models/ernie4_5_moe/modeling_ernie4_5_moe.py),
+`Ernie4_5_MoeDecoderLayer`; its config class reads `moe_layer_end_index: -1` as the last layer).
+
+The [SGLang Cookbook](https://github.com/sgl-project/sglang/blob/695903161e9d89a3117805ab9fc4756ff45adf4a/docs/cookbook/autoregressive/Baidu/Ernie4.5.mdx)
+reports nine median TPOTs on one MI300X at TP 1 (SGLang 0.5.7, random prompts). They are compared
+with the shipped `mi300x8-xgmi.sglang` calibration, which was fitted on other models, and with no
+calibration. Nothing is fitted to these points, and they are not in the calibration corpus. The
+figures are medians, so by the rule in [`public-calibration.md`](../docs/design/public-calibration.md)
+each is predicted as a pure decode step with no prefill. Assume BF16 weights and KV, MTP off,
+effective concurrency equal to max concurrency (the runs measured less: 14.1, 14.4 and 14.4 at 16;
+57 and 59 at 64; 90 at 100), and every request at the run's mean prompt length plus half its mean
+output (the random dataset's means are well below the nominal lengths).
+
+| Input / output | Concurrency | Published ms | Calibrated ms | Estimate / published − 1 | Uncalibrated ms | Estimate / published − 1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1000 / 1000 | 1 | 4.09 | 12.65 | +209.2% | 1.94 | −52.7% |
+| 1000 / 1000 | 16 | 12.16 | 31.37 | +158.0% | 7.51 | −38.2% |
+| 1000 / 1000 | 100 | 24.62 | 39.50 | +60.5% | 10.21 | −58.5% |
+| 1000 / 8000 | 1 | 4.13 | 12.72 | +208.0% | 1.96 | −52.6% |
+| 1000 / 8000 | 16 | 12.09 | 32.39 | +167.9% | 7.81 | −35.4% |
+| 1000 / 8000 | 64 | 19.15 | 42.46 | +121.7% | 10.95 | −42.8% |
+| 8000 / 1000 | 1 | 4.22 | 12.78 | +202.8% | 1.97 | −53.2% |
+| 8000 / 1000 | 16 | 14.24 | 33.28 | +133.7% | 8.07 | −43.3% |
+| 8000 / 1000 | 64 | 28.31 | 46.49 | +64.2% | 12.14 | −57.1% |
+
+The median absolute error is **158.0% calibrated** and **52.6% uncalibrated**: this is a miss, not
+an accuracy claim. Every calibrated estimate is too slow and every uncalibrated one too fast. The
+calibration's fixed per-step offset (`c0_s`, 8.17 ms) equals about 95% of the calibrated excess at
+concurrency 1, but only 40–43% at 16 and 35–55% at 64 and 100. The likely cause, not a proven one,
+is that the fit describes a different setup: its memory bandwidth is 1.56 TB/s against the data
+sheet's 5.3 TB/s, and 15 of the 19 fit points committed here are 8-GPU runs (the other 4 are on
+one GPU), while ERNIE ran on one GPU. The fit used 34 points; the InferenceMAX ones are not in the
+repository, so their GPU counts are not checked here. The test has no accuracy bound, since one
+chosen after seeing these errors would be arbitrary; it asserts only that all nine points are
+modelled. Reproduce with `uv run pytest -q -s tests/python/test_model.py -k ernie45_published`.

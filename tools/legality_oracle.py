@@ -97,7 +97,8 @@ RULES: dict[str, tuple[str, str]] = {
     ),
     "tp_gt_experts": (
         "engine",
-        "models/qwen2_moe.py, qwen3_moe.py, qwen3_next.py: tp_size > num_experts refused",
+        "models/qwen2_moe.py, qwen3_moe.py, qwen3_next.py, ernie45_moe.py: tp_size > experts "
+        "refused",
     ),
     "vision_heads": (
         "engine",
@@ -153,6 +154,12 @@ def _ffn_facts(tc: dict[str, Any]) -> tuple[list[int], list[int], int, int]:  # 
             dense = [tc["intermediate_size_mlp"]]
     elif mt in ("gpt_oss", "minimax_m2"):
         experts, moe_inter = tc["num_local_experts"], tc["intermediate_size"]
+    elif mt == "ernie4_5_moe":
+        experts, moe_inter = tc["moe_num_experts"], tc["moe_intermediate_size"]
+        if tc.get("moe_layer_start_index", 1) > 0:
+            dense = [tc["intermediate_size"]]
+        if tc.get("moe_num_shared_experts"):
+            shared = [moe_inter * tc["moe_num_shared_experts"]]
     elif tc.get("num_experts"):
         experts, moe_inter = tc["num_experts"], tc["moe_intermediate_size"]
         if tc.get("shared_expert_intermediate_size"):
@@ -264,7 +271,7 @@ def _layer_refusals(f: dict[str, Any], tp: int, ep: bool) -> list[str]:
 def _engine_refusals(f: dict[str, Any], tp: int, dp: int, pp: int, ep: bool) -> list[str]:
     """vLLM-specific rules, and the ones Lamport leaves open until R2."""
     r: list[str] = []
-    full_tp_cap = ("qwen2_moe", "qwen3_moe", "qwen3_next", "minimax_m2")
+    full_tp_cap = ("qwen2_moe", "qwen3_moe", "qwen3_next", "minimax_m2", "ernie4_5_moe")
     if f["experts"] and f["mt"] in full_tp_cap and tp > f["experts"]:
         r.append("tp_gt_experts")
     if f["mt"] == "gpt_oss" and f["moe_inter"] % (tp * pp * (dp if ep else 1)):

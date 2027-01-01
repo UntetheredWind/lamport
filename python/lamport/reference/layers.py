@@ -23,6 +23,7 @@ from typing import Any, Literal
 import numpy as np
 
 from lamport.reference.model import (
+    ERNIE,
     GEMMA,
     KIMI_LINEAR,
     MODEL_TYPE_ALIASES,
@@ -563,6 +564,9 @@ def _ffn(  # noqa: PLR0912
         shared = c.get("shared_expert_intermediate_size") or 0
     elif mt == "gemma4_text":  # the dense MLP runs on every token beside the experts
         e, ie, shared = c["num_experts"], c["moe_intermediate_size"], c["intermediate_size"]
+    elif mt == ERNIE:
+        e, ie = c["moe_num_experts"], c["moe_intermediate_size"]
+        shared = c["moe_num_shared_experts"] * ie
     elif mt == NEMOTRON_H:  # shared experts have their own width
         e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
         n_shared = c.get("n_shared_experts") or 0
@@ -580,7 +584,7 @@ def _ffn(  # noqa: PLR0912
         t.append(Tensor("hash_table", c["vocab_size"] * c["num_experts_per_tok"], "replicate"))
     elif mt != NEMOTRON_H and (
         c.get("topk_method") == "noaux_tc"
-        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite", KIMI_LINEAR)
+        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite", ERNIE, KIMI_LINEAR)
     ):
         # Per-expert score bias: a vector, not a matmul (counted with norms for compute).
         t.append(Tensor("norm", e, "replicate"))
@@ -592,6 +596,8 @@ def _ffn(  # noqa: PLR0912
         t.append(Tensor("shared_expert", mats * h * shared, "intermediate"))
     if mt == KIMI_LINEAR:
         k = c["num_experts_per_token"]
+    elif mt == ERNIE:
+        k = c["moe_k"]
     else:
         k = c["top_k_experts"] if mt == "gemma4_text" else c["num_experts_per_tok"]
     return t, Moe(e, k, per, mats * h * shared, ie, hash_routed)
@@ -709,7 +715,9 @@ def _layer(
     ft, m = _ffn(c, mt, moe, i)
     extra = [Tensor("norm", (4 if mt in (*GEMMA, "bloom") else 2) * h, "replicate")]
     if mtp:
-        extra += [Tensor("norm", 3 * h, "replicate"), Tensor("mtp_proj", 2 * h * h, "replicate")]
+        head_norms = 2 if mt == ERNIE else 3  # enorm, hnorm, and the shared head's final norm
+        extra += [Tensor("norm", head_norms * h, "replicate"),
+                  Tensor("mtp_proj", 2 * h * h, "replicate")]  # fmt: skip
     ix = _indexer(c)
     if ix is None:
         if not linear:
@@ -854,7 +862,7 @@ def from_config(name: str, c: dict[str, Any]) -> ModelLayers:
         )
         for i in range(n)
     )  # fmt: skip
-    mtp_moe = mt != "qwen3_5_text"
+    mtp_moe = mt not in ("qwen3_5_text", ERNIE)
     mtp = tuple(_layer(c, mt, n + j, mtp_moe, True) for j in range(mtp_layers(c, mt)))
     units = {
         u

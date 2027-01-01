@@ -27,7 +27,11 @@ QWEN3_HYBRID = ("qwen3_next", "qwen3_5_text", "qwen3_5_moe_text")
 KIMI_LINEAR = "kimi_linear"
 """Kimi Linear: a 3:1 hybrid of KDA linear attention and NoPE MLA full attention."""
 
-TIED_BY_DEFAULT = ("bloom", "qwen2", "qwen3", "smollm3", *GEMMA)
+ERNIE = "ernie4_5_moe"
+"""ERNIE 4.5 MoE: GQA, dense layers outside the MoE layer range, shared experts, a router bias,
+and dense MTP layers without a shared-head norm."""
+
+TIED_BY_DEFAULT = ("bloom", "qwen2", "qwen3", "smollm3", ERNIE, *GEMMA)
 
 OUTER_NORM_VECTORS = {"bloom": 4, "gptj": 2}
 """Affine final norm on GPT-J, plus an affine embedding norm on BLOOM."""
@@ -228,6 +232,35 @@ def _phi3_config(c: dict[str, Any]) -> dict[str, Any]:
     return dict(c, attention_bias=False, mlp_bias=False)
 
 
+def _check_ernie(c: dict[str, Any]) -> None:
+    """Refuse what the ERNIE 4.5 MoE formulas don't cover: lists, a vision tower, biased
+    projections, and out-of-range MoE fields. ERNIE-4.5-VL is another ``model_type``."""
+    sizes = ("moe_num_experts", "moe_intermediate_size", "moe_k")
+    layer_range = ("moe_layer_start_index", "moe_layer_end_index", "moe_layer_interval")
+    for key in (*sizes, "moe_num_shared_experts", *layer_range):
+        if isinstance(c.get(key), list):
+            raise ValueError(f"{key}: a list is not modelled")
+    if c.get("use_bias"):
+        raise ValueError("use_bias: biased projections are not modelled")
+    if c.get("vision_config") is not None:
+        raise ValueError("vision_config: a vision tower is not modelled")
+    for key in sizes:
+        if (c.get(key) or 0) < 1:
+            raise ValueError(f"{key}: missing or not positive")
+    if c["moe_k"] > c["moe_num_experts"]:
+        raise ValueError("moe_k: more than moe_num_experts")
+    if c.get("moe_num_shared_experts") is None:
+        raise ValueError("moe_num_shared_experts: missing")
+    # null means absent, as in the Rust adapter.
+    lows = (0, 0, -1, 1)
+    for key, low in zip(("moe_num_shared_experts", *layer_range), lows, strict=True):
+        value = c.get(key)
+        if value is not None and not low <= value < 2**32:
+            raise ValueError(f"{key}: out of range")
+    if c["moe_num_shared_experts"] * c["moe_intermediate_size"] >= 2**32:
+        raise ValueError("moe_num_shared_experts: shared expert width overflows u32")
+
+
 def dense_intermediate(c: dict[str, Any], mt: str) -> int:
     """One MLP branch. Original QWenMLP splits the configured width between w1 and w2."""
     width: int = c["intermediate_size_mlp"] if mt == "llama4" else c["intermediate_size"]
@@ -244,6 +277,10 @@ def text_config(c: dict[str, Any]) -> dict[str, Any]:
         _check_minimax_m2(c)
     if c.get("model_type") == "phi3":
         return _phi3_config(c)
+    if c.get("model_type") == ERNIE:
+        _check_ernie(c)
+    if c.get("model_type") == "ernie4_5_moe_vl":
+        raise ValueError("unsupported model_type ernie4_5_moe_vl (ERNIE-4.5-VL isn't modelled)")
     if c.get("model_type") == "qwen2_moe":
         # Both the inventory and the summary must include the gated shared path.
         width = c.get("shared_expert_intermediate_size")
@@ -466,6 +503,8 @@ def gqa_bias(c: dict[str, Any], mt: str) -> tuple[bool, bool]:
         return c.get("qkv_bias") is not False, False
     if mt == "phi3":  # fused QKV and output projections, both unbiased
         return False, False
+    if mt == ERNIE:  # its only bias switch is use_bias, refused when set
+        return False, False
     bias = bool(c.get("attention_bias", False))
     return mt == "qwen2" or bias, bias and mt not in ("qwen2", "glm4_moe")
 
@@ -548,6 +587,15 @@ def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:  # noqa: PLR0911
     if mt in ("qwen2_moe", "qwen3_moe", "qwen3_next", "qwen3_5_moe_text"):
         step = c.get("decoder_sparse_step") or 1
         return i not in (c.get("mlp_only_layers") or []) and (i + 1) % step == 0
+    if mt == ERNIE:  # Transformers' Ernie4_5_MoeDecoderLayer
+        n = c["num_hidden_layers"]
+        start, end, step = (
+            default if c.get(key) is None else c[key]
+            for key, default in (("moe_layer_start_index", 1), ("moe_layer_end_index", -1),
+                                 ("moe_layer_interval", 1))
+        )  # fmt: skip
+        end = n - 1 if end == -1 else end
+        return bool(start <= i <= end and (i + 1) % step == 0)
     if mt == KIMI_LINEAR:
         first_dense = c.get("first_k_dense_replace") or 0
         return i >= first_dense and i % (c.get("moe_layer_freq") or 1) == 0
@@ -557,7 +605,7 @@ def _is_moe(c: dict[str, Any], mt: str, i: int) -> bool:  # noqa: PLR0911
     return False
 
 
-def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
+def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:  # noqa: PLR0912
     """(params per layer by class, active matmul params per token) for one layer."""
     h = c["hidden_size"]
     p: Counter[str] = Counter()
@@ -581,6 +629,9 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
         shared = c.get("shared_expert_intermediate_size") or 0
     elif mt == "gemma4_text":  # the dense MLP runs on every token beside the experts
         e, ie, shared = c["num_experts"], c["moe_intermediate_size"], c["intermediate_size"]
+    elif mt == ERNIE:
+        e, ie = c["moe_num_experts"], c["moe_intermediate_size"]
+        shared = c["moe_num_shared_experts"] * ie
     elif mt == NEMOTRON_H:  # shared experts have their own width
         e, ie = c["n_routed_experts"], c["moe_intermediate_size"]
         n_shared = c.get("n_shared_experts") or 0
@@ -590,6 +641,8 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
         shared = (c.get("n_shared_experts") or 0) * ie
     if mt == KIMI_LINEAR:
         k = c["num_experts_per_token"]
+    elif mt == ERNIE:
+        k = c["moe_k"]
     else:
         k = c["top_k_experts"] if mt == "gemma4_text" else c["num_experts_per_tok"]
     if mt == "gemma4_text":  # router input and per-expert scales, three branch norms
@@ -602,7 +655,7 @@ def _ffn(c: dict[str, Any], mt: str, moe: bool) -> tuple[Counter[str], int]:
     # Nemotron-H keeps its router bias as a buffer, not a parameter: not counted.
     router_bias = mt != NEMOTRON_H and (
         c.get("topk_method") == "noaux_tc"
-        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite")
+        or mt in ("gpt_oss", "minimax_m2", "glm4_moe", "glm4_moe_lite", ERNIE)
         or mt == KIMI_LINEAR
     )
     p["router"] += h * e + (e if router_bias else 0) + shared_gate
@@ -734,11 +787,13 @@ def summary(c: dict[str, Any]) -> dict[str, Any]:
             s, cv = kda_state(c) if mt == KIMI_LINEAR else gdn_state(c)
             ssm, conv = ssm + s, conv + cv
     mtp = 0
-    mtp_moe = mt != "qwen3_5_text"
+    mtp_moe = mt not in ("qwen3_5_text", ERNIE)
+    # Two block norms, enorm, hnorm and (not on ERNIE) the shared head's final norm.
+    mtp_norms = 4 if mt == ERNIE else 5
     for _ in range(mtp_layers(c, mt)):
         ap, _, _ = _attention(c, mt)
         fp, _ = _ffn(c, mt, mtp_moe)
-        mtp += sum(ap.values()) + sum(fp.values()) + 5 * h + 2 * h * h
+        mtp += sum(ap.values()) + sum(fp.values()) + mtp_norms * h + 2 * h * h
     v = vision(raw)
     return {
         "total_params": sum(total.values()),

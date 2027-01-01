@@ -51,7 +51,7 @@ _EXPERT_LAYOUT = {
     "deepseek_v2": ("out_in", False), "deepseek_v3": ("out_in", False),
     "deepseek_v32": ("out_in", False), "kimi_k2": ("out_in", False),
     "glm4_moe": ("out_in", False), "glm4_moe_lite": ("out_in", False),
-    "gpt_oss": ("in_out", True), "llama4": ("in_out", False),
+    "gpt_oss": ("in_out", True), "llama4": ("in_out", False), "ernie4_5_moe": ("out_in", False),
 }  # fmt: skip
 _SUPPORTED = (
     "llama", "mistral", "granite", "phi3", "qwen2", "qwen3", "smollm3", "gemma2", "gemma3_text",

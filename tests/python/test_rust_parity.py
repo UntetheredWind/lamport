@@ -555,3 +555,29 @@ def test_sampled_step_parity(
     _close(got["cycle"], expected.cycle, "sampled cycle")
     _close(got["capacity_used"], expected.capacity_used, "vocabulary tables")
     assert got["layers"] == json.loads(cm.step(plan.to_json(), st))["layers"]
+
+
+@pytest.mark.parametrize("spec_k", [0, 1])
+def test_ernie45_parity(spec_k: int) -> None:
+    """ERNIE 4.5 MoE: a dense first layer, shared experts, EP, and the dense MTP drafter with no
+    shared-head norm."""
+    name = "ernie-4.5-21b-a3b"
+    cfg = json.loads((ROOT / "models" / name / "config.json").read_text(encoding="utf-8"))
+    ref_layers = layers.from_config(name, cfg)
+    assert [i for i, layer in enumerate(ref_layers.layers) if layer.moe] == list(range(1, 28))
+    assert len(ref_layers.mtp_layers) == 1 and ref_layers.mtp_layers[0].moe is None
+    for plan in ({"tp": 2}, {"tp": 2, "dp": 2, "expert_parallel": True}):
+        state: dict[str, Any] = {
+            "contexts": [1.0, 6144.0, 30720.0],
+            "prefill_tokens": 256,
+            "prefill_context": 512,
+        }
+        if spec_k:
+            state.update(spec_k=1, acceptance=[0.7])
+        case = {"model": name, "machine": "mi300x8-xgmi", "cfg": cfg, "plan": plan,
+                "hal": False, "state": state}  # fmt: skip
+        ref, rust = _reference(case), _rust(case)
+        assert isinstance(ref, dict) and isinstance(rust, dict), (ref, rust)
+        assert ref["feasible"] and rust["feasible"]
+        assert (ref["t_draft"] > 0) == bool(spec_k)
+        _close(rust, ref, f"ernie4_5_moe spec_k={spec_k} {plan}")

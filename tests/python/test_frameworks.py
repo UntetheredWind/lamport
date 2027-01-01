@@ -224,3 +224,14 @@ def test_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
                  "--machine", str(ROOT / "machines" / "h100x8-nvlink.yaml"),
                  "--concurrency", "4", "--context", "1024", "-o", str(out),
                  "--export-shardy", str(sdy)]) == 1  # fmt: skip
+
+
+def test_ernie45_export() -> None:
+    doc = export(ir(8, ep=True, layers=28), "ernie-4.5-21b-a3b", "jax-shardy")
+    names = by_name(doc)
+    assert names["model.layers.{i}.mlp.gate_proj.weight"][0]["layers"] == [0, 1]
+    assert names["model.layers.{i}.mlp.experts.gate_up_proj"][0]["layers"] == [1, 28]
+    assert names["model.layers.{i}.mlp.shared_experts.down_proj.weight"][0]["layers"] == [1, 28]
+    assert "model.layers.{i}.self_attn.q_proj.bias" not in names
+    assert "lm_head.weight" not in names  # tied
+    assert any("MTP layers" in n for n in doc["notes"])

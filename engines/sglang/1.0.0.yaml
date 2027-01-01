@@ -175,6 +175,10 @@ rules:
              cond: "len(output_partition_sizes) > 1: output_partition_size % block_n != 0"}
 
 architectures:
+  # Ernie4_5_MoeForCausalLM (models/ernie4.py at this commit) needs no entry: attention is
+  # LlamaAttention, the MLPs are DeepseekV2MLP, the experts are FusedMoE, there is no check of TP
+  # against moe_num_experts, and load_weights skips the MTP weights (ernie4_eagle.py serves them
+  # for speculative decoding only).
   DeepseekV3ForCausalLM:
     extra:
       - id: deepseek_tp_le_experts

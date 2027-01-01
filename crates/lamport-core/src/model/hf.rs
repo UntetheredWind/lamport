@@ -10,6 +10,7 @@
 //! | dense GQA + sandwich norms + sliding windows | `gemma2`, `gemma3_text`, `gemma3` (its `text_config`) |
 //! | as Gemma 3, wider global layers, optional parallel MoE | `gemma4`, `gemma4_unified` (their `text_config`), `gemma4_text`, `gemma4_unified_text` |
 //! | MoE | `qwen2_moe`, `qwen3_moe`, `mixtral` |
+//! | GQA + dense layers + MoE with shared experts + dense MTP | `ernie4_5_moe` |
 //! | MoE + chunked attention | `llama4` (its `text_config`), `llama4_text` |
 //! | Gated DeltaNet + gated attention + dense/MoE + MTP | `qwen3_next`, `qwen3_5` (its `text_config`), `qwen3_5_text`, `qwen3_5_moe` (its `text_config`), `qwen3_5_moe_text` |
 //! | GQA + sinks + MoE | `gpt_oss` |
@@ -60,7 +61,7 @@ pub enum SpecError {
     },
 }
 
-const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
+const SUPPORTED: &str = "llama, mistral, granite, bloom, gptj, olmo2, phi3, qwen, qwen2, qwen3, gemma2, gemma3, gemma3_text, gemma4, gemma4_unified, gemma4_text, gemma4_unified_text, qwen2_moe, qwen3_moe, mixtral, ernie4_5_moe, llama4, llama4_text, qwen3_next, qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, gpt_oss, glm4_moe, glm4_moe_lite, deepseek_v2, deepseek_v3, deepseek_v32, kimi_k2, kimi_linear, nemotron_h, deepseek_v4, minimax_m2";
 
 /// The subset of HF config fields the adapters read.
 #[derive(Debug, Default, Deserialize)]
@@ -89,6 +90,14 @@ pub(crate) struct HfConfig {
     pub(crate) shared_expert_intermediate_size: Option<u32>,
     pub(crate) decoder_sparse_step: Option<u32>,
     pub(crate) mlp_only_layers: Option<Vec<u32>>,
+    // ERNIE 4.5 MoE
+    pub(crate) moe_num_experts: Option<u32>,
+    // Signed so the adapter can refuse a negative value by name.
+    pub(crate) moe_num_shared_experts: Option<i64>,
+    pub(crate) moe_k: Option<u32>,
+    pub(crate) moe_layer_start_index: Option<i64>,
+    pub(crate) moe_layer_end_index: Option<i64>,
+    pub(crate) moe_layer_interval: Option<i64>,
     // DeepSeek
     pub(crate) n_routed_experts: Option<u32>,
     pub(crate) n_shared_experts: Option<u32>,
@@ -270,6 +279,7 @@ fn group_layers(
                 extra_norms: false,
                 single_norm: false,
                 norm_bias: false,
+                no_head_norm: false,
                 compressed: None,
             }),
         }
@@ -405,6 +415,7 @@ fn with_spans(groups: Vec<LayerGroup>, w: &[Span]) -> Vec<LayerGroup> {
                         && p.extra_norms == g.extra_norms
                         && p.single_norm == g.single_norm
                         && p.norm_bias == g.norm_bias
+                        && p.no_head_norm == g.no_head_norm
                         && p.window == window
                         && p.chunk == chunk
                         && p.compressed == g.compressed
@@ -978,6 +989,89 @@ fn moe_gqa(c: &HfConfig, mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool)
         layers.push((attention, if is_moe { moe } else { dense_ffn(c, false)? }));
     }
     Ok((group_layers(layers, LayerRole::Decoder, 0), false))
+}
+
+/// ERNIE 4.5 MoE (`ernie4_5_moe`: ERNIE-4.5-21B-A3B): GQA with no biases or QK norm; layer `i`
+/// is MoE when `moe_layer_start_index <= i <= moe_layer_end_index` and `(i + 1)` is a multiple of
+/// `moe_layer_interval` (end `-1` = the last layer), else dense. That is Transformers 5.0.0
+/// (`modeling_ernie4_5_moe.py`, `Ernie4_5_MoeDecoderLayer`) and vLLM's rule; SGLang 1.0.0 counts
+/// the interval from the start index, which is the same at interval 1. MoE layers hold
+/// `moe_num_experts` routed experts (`moe_k` per token), one shared MLP `moe_num_shared_experts`
+/// experts wide, and a router bias (`moe_statics.e_score_correction_bias`, always stored). The
+/// MTP layers (`num_nextn_predict_layers`) are dense, and have no shared-head norm.
+fn ernie4_5_moe(c: &HfConfig, _mt: &str, k: &Common) -> Result<(Vec<LayerGroup>, bool), SpecError> {
+    let refuse = |field: &'static str, message: &str| SpecError::Field {
+        field,
+        message: message.into(),
+    };
+    if c.use_bias == Some(true) {
+        return Err(refuse("use_bias", "biased projections are not modelled"));
+    }
+    if c.vision_config.is_some() {
+        return Err(refuse("vision_config", "a vision tower is not modelled"));
+    }
+    let attention = k.gqa(false, false, false)?;
+    let experts = req(c.moe_num_experts, "moe_num_experts")?;
+    let top_k = req(c.moe_k, "moe_k")?;
+    if top_k > experts {
+        return Err(SpecError::Field {
+            field: "moe_k",
+            message: format!("{top_k} > {experts} experts"),
+        });
+    }
+    let expert_intermediate = req(c.moe_intermediate_size, "moe_intermediate_size")?;
+    let index =
+        |v: i64, field| u32::try_from(v).map_err(|_| refuse(field, "must be a non-negative u32"));
+    let shared = c
+        .moe_num_shared_experts
+        .ok_or_else(|| refuse("moe_num_shared_experts", "missing"))?;
+    let shared_intermediate = index(shared, "moe_num_shared_experts")?
+        .checked_mul(expert_intermediate)
+        .ok_or_else(|| {
+            refuse(
+                "moe_num_shared_experts",
+                "shared expert width overflows u32",
+            )
+        })?;
+    let moe = Ffn::Moe {
+        experts,
+        top_k,
+        expert_intermediate,
+        shared_intermediate,
+        router_bias: true,
+        hash_table: None,
+        expert_bias: false,
+        shared_gate: false,
+        scaled_router: false,
+        gated: true,
+    };
+    let start = index(
+        c.moe_layer_start_index.unwrap_or(1),
+        "moe_layer_start_index",
+    )?;
+    let end = match c.moe_layer_end_index.unwrap_or(-1) {
+        -1 => k.n_layers - 1,
+        e => index(e, "moe_layer_end_index")?,
+    };
+    let interval = index(c.moe_layer_interval.unwrap_or(1), "moe_layer_interval")?;
+    let interval = req(Some(interval), "moe_layer_interval")?;
+    let dense = dense_ffn(c, false)?;
+    let layers = (0..k.n_layers).map(|i| {
+        let is_moe = i >= start && i <= end && (i + 1).is_multiple_of(interval);
+        (attention, if is_moe { moe } else { dense })
+    });
+    let mut groups = group_layers(layers, LayerRole::Decoder, 0);
+    let mtp = c.num_nextn_predict_layers.unwrap_or(0);
+    let mut mtp_groups = group_layers(
+        (0..mtp).map(|_| (attention, dense)),
+        LayerRole::Mtp,
+        k.n_layers,
+    );
+    for g in &mut mtp_groups {
+        g.no_head_norm = true;
+    }
+    groups.extend(mtp_groups);
+    Ok((groups, true))
 }
 
 /// gpt-oss: GQA with biases and per-head sinks; every layer MoE with biased experts and router.
@@ -1869,6 +1963,33 @@ fn with_v4_caches(
     Ok(out)
 }
 
+/// A list in an ERNIE MoE field fails the typed parse, before `model_type` is dispatched.
+/// ERNIE-4.5-VL (`ernie4_5_moe_vl`) lists some per modality: report it as unsupported, and name
+/// the field in an `ernie4_5_moe` config.
+fn ernie_error(text: &str) -> Option<SpecError> {
+    let raw: serde_json::Value = serde_json::from_str(text).ok()?;
+    match raw["model_type"].as_str()? {
+        "ernie4_5_moe" => {}
+        vl @ "ernie4_5_moe_vl" => return Some(SpecError::Unsupported(vl.into())),
+        _ => return None,
+    }
+    [
+        "moe_num_experts",
+        "moe_num_shared_experts",
+        "moe_intermediate_size",
+        "moe_k",
+        "moe_layer_start_index",
+        "moe_layer_end_index",
+        "moe_layer_interval",
+    ]
+    .into_iter()
+    .find(|f| raw[*f].is_array())
+    .map(|field| SpecError::Field {
+        field,
+        message: "a list is not modelled".into(),
+    })
+}
+
 /// Read the bounded input before adapting any family-specific dimensions.
 fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
     if text.len() as u64 > MAX_CONFIG_BYTES {
@@ -1876,8 +1997,8 @@ fn parse_config(text: &str) -> Result<HfConfig, SpecError> {
             "config is larger than {MAX_CONFIG_BYTES} bytes"
         )));
     }
-    let mut c: HfConfig =
-        serde_json::from_str(text).map_err(|e| SpecError::Parse(e.to_string()))?;
+    let mut c: HfConfig = serde_json::from_str(text)
+        .map_err(|e| ernie_error(text).unwrap_or_else(|| SpecError::Parse(e.to_string())))?;
     match c.model_type.as_deref() {
         Some("qwen") => original_qwen(&mut c, text)?,
         Some("bloom" | "gptj") => legacy_mha_config(&mut c, text)?,
@@ -1969,6 +2090,7 @@ impl ModelSpec {
             "llama4" => llama4,
             "qwen3_next" | "qwen3_5_text" | "qwen3_5_moe_text" => qwen3_hybrid,
             "gpt_oss" => gpt_oss,
+            "ernie4_5_moe" => ernie4_5_moe,
             "minimax_m2" => minimax_m2,
             "kimi_linear" => kimi_linear,
             "glm4_moe" => glm4_moe,

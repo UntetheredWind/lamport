@@ -151,3 +151,21 @@ fn glm4_engine_refusals_and_search() {
         }
     }
 }
+
+#[test]
+fn ernie45_tp_beyond_experts() {
+    // 64 routed experts: vLLM refuses TP 128; SGLang 1.0.0's ernie4.py has no such check.
+    let rule = "ernie4_5_moe_tp_le_experts";
+    let (_, vllm) = load("ernie-4.5-21b-a3b", Engine::Vllm);
+    assert_eq!(vllm.refusals(&split(4, 1, false)), Vec::<String>::new());
+    let r = vllm.refusals(&split(128, 1, false));
+    assert!(
+        r.iter()
+            .any(|m| m.contains(rule) && m.contains("ernie45_moe.py")),
+        "{r:?}"
+    );
+    let (_, sglang) = load("ernie-4.5-21b-a3b", Engine::Sglang);
+    assert_eq!(sglang.refusals(&split(4, 1, false)), Vec::<String>::new());
+    let r = sglang.refusals(&split(128, 1, false));
+    assert!(r.iter().all(|m| !m.contains("experts")), "{r:?}");
+}

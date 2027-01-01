@@ -337,6 +337,7 @@ pub enum LayerRole {
 
 /// Consecutive identical layers `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[allow(clippy::struct_excessive_bools)] // independent norm-layout switches, not states
 pub struct LayerGroup {
     /// First layer index.
     pub start: u32,
@@ -368,6 +369,10 @@ pub struct LayerGroup {
     /// Affine LayerNorm stores a bias beside each scale (BLOOM).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub norm_bias: bool,
+    /// An MTP layer whose shared head has no final norm (ERNIE 4.5: only `mtp_emb_norm` and
+    /// `mtp_hidden_norm`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_head_norm: bool,
     /// Compressed cache entries (DeepSeek-V4 `csa` / `hca`): `ratio` tokens pooled into one entry
     /// per layer. `None` = none (the layer's KV is the MLA latent or GQA heads, read per token).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -981,6 +986,12 @@ impl LayerGroup {
         scales * (1 + u64::from(self.norm_bias))
     }
 
+    /// Hidden-size norm vectors of an MTP layer outside its block: DeepSeek MTP's enorm, hnorm
+    /// and the shared head's final norm (no last one with `no_head_norm`).
+    pub fn mtp_norms(&self) -> u64 {
+        3 - u64::from(self.no_head_norm)
+    }
+
     /// Parameters of one layer of the group, per class (its hidden-size norms included).
     pub fn layer_params(&self, hidden: u64) -> ParamCounts {
         let mut c = ParamCounts::new();
@@ -989,7 +1000,7 @@ impl LayerGroup {
         add(&mut c, TensorClass::Norm, self.norms() * hidden);
         if self.role == LayerRole::Mtp {
             // DeepSeek MTP: enorm, hnorm, the final norm of the shared head, and eh_proj (2h -> h).
-            add(&mut c, TensorClass::Norm, 3 * hidden);
+            add(&mut c, TensorClass::Norm, self.mtp_norms() * hidden);
             add(&mut c, TensorClass::MtpProj, 2 * hidden * hidden);
         }
         c

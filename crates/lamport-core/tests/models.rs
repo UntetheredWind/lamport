@@ -1843,3 +1843,121 @@ fn minimax_m2_refuses_unmodelled_variants() {
         assert!(err.contains(named), "{field}: {err}");
     }
 }
+
+/// `baidu/ERNIE-4.5-21B-A3B-PT` at 87db95487941cb39592ee0abca3b9155a6d19c5c: layer 0 dense,
+/// layers 1-27 MoE (64 routed experts and a shared expert two wide), one dense MTP layer. Every
+/// tensor is BF16 except each MoE layer's router (`gate.weight` and
+/// `moe_statics.e_score_correction_bias`) in FP32; the head is tied. The index's `total_size` is
+/// 43,906,162,432 bytes.
+#[test]
+fn ernie45_moe_matches_checkpoint_bytes() {
+    let m = spec("ernie-4.5-21b-a3b");
+    let s = m.summary();
+    assert!(m.tied_embeddings);
+    assert_eq!(s.total_params, 21_825_437_888);
+    assert_eq!(s.mtp_params, 123_217_920);
+    let elements = s.total_params + s.mtp_params;
+    assert_eq!(elements, 21_948_655_808);
+    let f32_elements = s.params_by_class[&TensorClass::Router];
+    assert_eq!(f32_elements, 27 * (64 * 2560 + 64));
+    assert_eq!(elements - f32_elements, 21_944_230_400);
+    assert_eq!(
+        2 * (elements - f32_elements) + 4 * f32_elements,
+        43_906_162_432
+    );
+    assert_eq!(s.layers, 28);
+    assert_eq!(s.kv_elements_per_token, 28 * 2 * 4 * 128);
+
+    assert_eq!(m.groups.len(), 3);
+    let [dense, moe, mtp] = [m.groups[0], m.groups[1], m.groups[2]];
+    assert_eq!((dense.start, dense.end), (0, 1));
+    assert!(matches!(
+        dense.ffn,
+        Ffn::Dense {
+            intermediate: 12288,
+            ..
+        }
+    ));
+    assert_eq!((moe.start, moe.end), (1, 28));
+    assert!(matches!(
+        moe.ffn,
+        Ffn::Moe {
+            experts: 64,
+            top_k: 6,
+            expert_intermediate: 1536,
+            shared_intermediate: 3072,
+            router_bias: true,
+            ..
+        }
+    ));
+    assert_eq!(mtp.role, LayerRole::Mtp);
+    assert_eq!((mtp.start, mtp.end), (28, 29));
+    assert_eq!(mtp.ffn, dense.ffn);
+    assert_eq!(mtp.mtp_norms(), 2); // mtp_emb_norm and mtp_hidden_norm only
+}
+
+/// `baidu/ERNIE-4.5-VL-28B-A3B-PT`'s MoE field shapes (one entry per modality, under its own
+/// `model_type`) are reported as unsupported, not as a type error.
+#[test]
+fn ernie45_vl_is_unsupported() {
+    let mut c: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../models/ernie-4.5-21b-a3b/config.json"
+    ))
+    .unwrap();
+    c["model_type"] = "ernie4_5_moe_vl".into();
+    c["moe_intermediate_size"] = serde_json::json!([1536, 512]);
+    c["moe_num_experts"] = serde_json::json!([64, 64]);
+    c["moe_layer_start_index"] = serde_json::json!([1, 1]);
+    c["moe_layer_end_index"] = serde_json::json!([29, 28]);
+    let err = ModelSpec::from_hf_config_str("vl", &c.to_string()).unwrap_err();
+    assert!(
+        matches!(&err, lamport_core::model::hf::SpecError::Unsupported(t) if t == "ernie4_5_moe_vl"),
+        "{err}"
+    );
+}
+
+/// ERNIE's MoE layer range (end -1 = last layer, interval on `i + 1`) and the refusals.
+#[test]
+fn ernie45_moe_layer_range_and_rejections() {
+    let base = include_str!("../../../models/ernie-4.5-21b-a3b/config.json");
+    let with = |key: &str, value: serde_json::Value| {
+        let mut c: serde_json::Value = serde_json::from_str(base).unwrap();
+        c[key] = value;
+        ModelSpec::from_hf_config_str("ernie", &c.to_string())
+    };
+    let moe_layers = |m: &ModelSpec| -> Vec<u32> {
+        m.decoder_groups()
+            .filter(|g| matches!(g.ffn, Ffn::Moe { .. }))
+            .flat_map(|g| g.start..g.end)
+            .collect()
+    };
+    let m = with("moe_layer_end_index", (-1).into()).unwrap();
+    assert_eq!(moe_layers(&m), (1..28).collect::<Vec<_>>());
+    let m = with("moe_layer_end_index", 3.into()).unwrap();
+    assert_eq!(moe_layers(&m), vec![1, 2, 3]);
+    let m = with("moe_layer_interval", 2.into()).unwrap();
+    assert_eq!(moe_layers(&m), (1..28).step_by(2).collect::<Vec<_>>());
+
+    for (field, value) in [
+        ("moe_num_experts", serde_json::json!([64, 64])),
+        ("moe_intermediate_size", serde_json::json!([1536, 512])),
+        ("moe_layer_start_index", serde_json::json!([1, 1])),
+        ("moe_layer_end_index", serde_json::json!([27, 26])),
+        ("use_bias", true.into()),
+        ("vision_config", serde_json::json!({})),
+        ("moe_layer_end_index", (-2).into()),
+        ("moe_layer_interval", 0.into()),
+        ("moe_k", 65.into()),
+        ("moe_num_shared_experts", serde_json::Value::Null),
+        ("moe_layer_start_index", (-1).into()),
+        ("moe_layer_interval", (-1).into()),
+        ("moe_num_shared_experts", (-1).into()),
+        ("moe_num_shared_experts", (1 << 22).into()),
+    ] {
+        let err = with(field, value.clone()).unwrap_err();
+        assert!(
+            matches!(err, lamport_core::model::hf::SpecError::Field { field: f, .. } if f == field),
+            "{field} = {value}: {err}"
+        );
+    }
+}

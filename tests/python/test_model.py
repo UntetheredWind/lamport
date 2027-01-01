@@ -686,3 +686,140 @@ def test_kimi_linear_kda_state_mla_kv_and_moe_routing() -> None:
     assert s["params_by_class"]["shared_expert"] == 26 * 3 * 2304 * 1024
     assert len(cfg["linear_attn_config"]["kda_layers"]) == 20
     assert len(cfg["linear_attn_config"]["full_attn_layers"]) == 7
+
+
+ERNIE45 = ROOT / "models/ernie-4.5-21b-a3b/config.json"
+
+
+def test_ernie45_checkpoint_bytes() -> None:
+    """``baidu/ERNIE-4.5-21B-A3B-PT``: all BF16 except each MoE layer's router weights and
+    ``e_score_correction_bias`` in FP32; the index's ``total_size`` is 43,906,162,432 bytes."""
+    summary = model.from_hf_config(ERNIE45).summary
+    assert summary == ref_model.summary(json.loads(ERNIE45.read_text(encoding="utf-8")))
+    elements = summary["total_params"] + summary["mtp_params"]
+    f32 = summary["params_by_class"]["router"]
+    assert (elements, f32) == (21_948_655_808, 4_425_408)
+    assert 2 * (elements - f32) + 4 * f32 == 43_906_162_432
+    assert summary["mtp_params"] == 123_217_920
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("moe_layer_end_index", -1), ("moe_layer_end_index", 3), ("moe_layer_interval", 2),
+     ("moe_layer_start_index", 0), ("moe_num_shared_experts", 0),
+     ("num_nextn_predict_layers", 0), ("moe_layer_start_index", None),
+     ("moe_layer_end_index", None), ("moe_layer_interval", None)],
+)  # fmt: skip
+def test_ernie45_variants_agree(tmp_path: Path, key: str, value: int | None) -> None:
+    config = json.loads(ERNIE45.read_text(encoding="utf-8"))
+    config[key] = value
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert model.from_hf_config(path).summary == ref_model.summary(config)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("moe_num_experts", [64, 64]), ("moe_intermediate_size", [1536, 512]),
+     ("moe_layer_start_index", [1, 1]), ("moe_layer_end_index", [27, 26]), ("use_bias", True),
+     ("vision_config", {}), ("moe_layer_end_index", -2), ("moe_layer_interval", 0),
+     ("moe_k", 65), ("moe_num_shared_experts", None), ("moe_layer_start_index", -1),
+     ("moe_layer_interval", -1), ("moe_num_shared_experts", -1),
+     ("moe_num_shared_experts", 2**22)],
+)  # fmt: skip
+def test_ernie45_refusals(tmp_path: Path, key: str, value: object) -> None:
+    from lamport.reference import layers  # noqa: PLC0415
+
+    config = json.loads(ERNIE45.read_text(encoding="utf-8"))
+    config[key] = value
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(ValueError, match=key):
+        model.from_hf_config(path)
+    with pytest.raises(ValueError, match=key):
+        ref_model.summary(config)
+    with pytest.raises(ValueError, match=key):
+        layers.from_config("ernie", config)
+
+
+def test_ernie45_vl_is_unsupported(tmp_path: Path) -> None:
+    """The MoE field shapes of ``baidu/ERNIE-4.5-VL-28B-A3B-PT``'s config (one entry per
+    modality under its own ``model_type``)."""
+    from lamport.reference import layers  # noqa: PLC0415
+
+    config = json.loads(ERNIE45.read_text(encoding="utf-8"))
+    config.update(
+        model_type="ernie4_5_moe_vl",
+        moe_intermediate_size=[1536, 512],
+        moe_num_experts=[64, 64],
+        moe_layer_start_index=[1, 1],
+        moe_layer_end_index=[29, 28],
+        moe_num_shared_experts=2,
+        vision_config={"depth": 32, "hidden_size": 1280, "num_heads": 16, "patch_size": 14},
+    )
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    unsupported = "unsupported model_type .*ernie4_5_moe_vl"
+    with pytest.raises(ValueError, match=unsupported):
+        model.from_hf_config(path)
+    with pytest.raises(ValueError, match=unsupported):
+        ref_model.summary(config)
+    with pytest.raises(ValueError, match=unsupported):
+        layers.from_config("ernie", config)
+
+
+# SGLang Cookbook, ERNIE-4.5-21B-A3B-PT section 5.1 (pinned at sgl-project/sglang commit
+# 695903161e9d89a3117805ab9fc4756ff45adf4a): 1x MI300X, --tp 1, SGLang 0.5.7, random dataset,
+# --request-rate inf. Each tuple is (nominal input, nominal output, max concurrency, prompts,
+# total input tokens, total generated tokens, published median TPOT s).
+_SGLANG_ERNIE45_URL = (
+    "https://github.com/sgl-project/sglang/blob/695903161e9d89a3117805ab9fc4756ff45adf4a"
+    "/docs/cookbook/autoregressive/Baidu/Ernie4.5.mdx"
+)
+ERNIE45_PUBLISHED_TPOT = [
+    (1000, 1000, 1, 10, 6101, 4220, 0.00409),
+    (1000, 1000, 16, 80, 39668, 40805, 0.01216),
+    (1000, 1000, 100, 500, 249831, 252662, 0.02462),
+    (1000, 8000, 1, 10, 6101, 44462, 0.00413),
+    (1000, 8000, 16, 80, 39668, 318306, 0.01209),
+    (1000, 8000, 64, 320, 158939, 1301025, 0.01915),
+    (8000, 1000, 1, 10, 41941, 4220, 0.00422),
+    (8000, 1000, 16, 80, 300020, 41669, 0.01424),
+    (8000, 1000, 64, 320, 1273893, 170000, 0.02831),
+]  # fmt: skip
+
+
+def test_ernie45_published_latency_trust_check() -> None:
+    """All nine published runs against the shipped ``mi300x8-xgmi.sglang`` calibration (fitted
+    on other models, never on ERNIE) and against no calibration. Nothing is fitted to these
+    points and there is no accuracy bound: the signed errors are printed, and the test only
+    requires every point to be modelled. The published figures are medians, so each is a pure
+    decode step with no prefill (``docs/design/public-calibration.md``). Assumes BF16 weights
+    and KV, MTP off, effective concurrency equal to max concurrency, and each request at the
+    run's mean prompt length plus half its mean output. Run with ``-s`` to see the table
+    (``models/README.md`` records it)."""
+    from lamport import _core  # noqa: PLC0415
+
+    mpath = str(ROOT / "machines" / "mi300x8-xgmi.yaml")
+    cpath = str(ROOT / "calibrations" / "public" / "mi300x8-xgmi.sglang.calib.yaml")
+    plan = json.dumps(
+        {"tp": 1, "dp": 1, "pp": 1, "expert_parallel": False,
+         "weight_format": "bf16", "kv_format": "bf16"}
+    )  # fmt: skip
+    errors: dict[str, list[float]] = {"calibrated": [], "uncalibrated": []}
+    print("input output conc published_ms calibrated_ms error uncalibrated_ms error")
+    for nin, nout, conc, prompts, tin, tout, published in ERNIE45_PUBLISHED_TPOT:
+        isl, osl = tin / prompts, tout / prompts
+        state = json.dumps({"contexts": [isl + osl / 2.0] * conc})
+        row = f"{nin} {nout} {conc} {published * 1e3:.2f}"
+        for label, calib in (("calibrated", cpath), ("uncalibrated", None)):
+            cm = _core.CostModel(str(ERNIE45), mpath, "{}", calib)
+            step = json.loads(cm.step(plan, state))
+            assert step["feasible"], (nin, nout, conc, label)
+            error = step["tpot"] / published - 1.0
+            errors[label].append(error)
+            row += f" {step['tpot'] * 1e3:.2f} {error:+.1%}"
+        print(row)
+    for label, e in errors.items():
+        assert len(e) == 9
+        print(f"{label} median |error| {sorted(map(abs, e))[4]:.1%} ({_SGLANG_ERNIE45_URL})")
